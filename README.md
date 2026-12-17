@@ -10,8 +10,8 @@ pools and volumes, networks, commands and their results, users and tokens, the a
 
 The only thing left out is what the API leaves out: the graphical and serial consoles.
 
-> **Status: design only.** This repository holds no code yet. This page says what `svmmctl` is meant
-> to be, so that the first commands follow it.
+> **Status: early.** `whoami` and `api` work; the other commands below follow. This page says what
+> `svmmctl` is meant to be, so that the next commands follow it.
 
 ## Authentication
 
@@ -29,8 +29,9 @@ An API token, and nothing else. There is no user name and password login in `svm
 
 The token is sent as `Authorization: Bearer <token>` on every request. Prefer the environment variable
 or a token file to a command line option: the arguments of a program are visible to the other users of
-the machine. A server with a certificate from a private CA is trusted with a CA file, not by turning
-verification off.
+the machine: `SVMM_TOKEN_FILE` names a file that holds the token. A server with a certificate from a
+private CA is trusted with a CA file (`SVMM_CA`, PEM), not by turning verification off. Only `https://`
+servers are accepted, and redirects are never followed, so the token cannot be sent anywhere else.
 
 ## Using it
 
