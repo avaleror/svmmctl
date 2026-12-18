@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const twoVMs = `{"vms":[
@@ -117,5 +118,60 @@ func TestVmUsageErrors(t *testing.T) {
 		if code, _, _ := run(t, getenv, "", args...); code != 2 {
 			t.Errorf("%v: code=%d, want 2", args, code)
 		}
+	}
+}
+
+func TestWaitRetriesABriefOutage(t *testing.T) {
+	var polls atomic.Int32
+	getenv := env(t, func(w http.ResponseWriter, r *http.Request) {
+		switch polls.Add(1) {
+		case 1:
+			io.WriteString(w, `{"command":{"id":"c1","action":"start_vm","status":"pending"}}`)
+		case 2, 3:
+			w.WriteHeader(503)
+			io.WriteString(w, `{"error":{"code":"unavailable","message":"Try again."}}`)
+		default:
+			io.WriteString(w, `{"command":{"id":"c1","action":"start_vm","status":"ok"}}`)
+		}
+	})
+	code, out, errs := run(t, getenv, "", "command", "-wait", "5s", "c1")
+	if code != 0 || !strings.Contains(out, "c1 start_vm: ok") || polls.Load() != 4 {
+		t.Fatalf("code=%d out=%q err=%q polls=%d", code, out, errs, polls.Load())
+	}
+}
+
+func TestWaitDoesNotRetryAnAnswerThatWillNotChange(t *testing.T) {
+	var polls atomic.Int32
+	getenv := env(t, func(w http.ResponseWriter, r *http.Request) {
+		polls.Add(1)
+		w.WriteHeader(404)
+		io.WriteString(w, `{"error":{"code":"not_found","message":"Not found."}}`)
+	})
+	code, _, errs := run(t, getenv, "", "command", "-wait", "5s", "gone")
+	if code != 1 || polls.Load() != 1 || !strings.Contains(errs, "outcome is unknown") {
+		t.Fatalf("code=%d err=%q polls=%d", code, errs, polls.Load())
+	}
+}
+
+func TestWaitEndsAtTheDeadline(t *testing.T) {
+	getenv := env(t, func(w http.ResponseWriter, r *http.Request) {
+		select { // a server that never answers: the wait must still end on time
+		case <-r.Context().Done():
+		case <-time.After(10 * time.Second):
+		}
+	})
+	start := time.Now()
+	code, _, errs := run(t, getenv, "", "command", "-wait", "200ms", "slow")
+	if code != 1 || time.Since(start) > 5*time.Second || !strings.Contains(errs, "no answer about command slow") {
+		t.Fatalf("code=%d err=%q after %s", code, errs, time.Since(start))
+	}
+}
+
+func TestOnlyOkIsSuccess(t *testing.T) {
+	getenv := env(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"command":{"id":"c2","action":"start_vm","status":"exploded"}}`)
+	})
+	if code, _, errs := run(t, getenv, "", "command", "c2"); code != 1 || !strings.Contains(errs, `"exploded"`) {
+		t.Fatalf("code=%d err=%q", code, errs)
 	}
 }

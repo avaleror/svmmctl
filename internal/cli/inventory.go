@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -206,12 +207,27 @@ func vmPower(c *client.Client, stdout io.Writer, output, action, ref string, wai
 	return commandShow(c, stdout, output, r.Command.ID, wait)
 }
 
-// commandShow prints a command. With wait > 0 it polls until the command leaves pending or wait passes.
+// commandShow prints a command. With wait > 0 it polls until the command leaves pending or wait
+// passes. While waiting, a network error or a 5xx answer is retried until the deadline, and no
+// single request outlives it: the action may well succeed while the network or a proxy blinks.
 func commandShow(c *client.Client, stdout io.Writer, output, id string, wait time.Duration) error {
-	deadline := time.Now().Add(wait)
+	start := time.Now()
+	deadline := start.Add(wait)
 	for {
-		out, err := c.Do("GET", "/commands/"+url.PathEscape(id), nil)
+		out, err := pollCommand(c, id, wait, deadline)
 		if err != nil {
+			if wait > 0 && retryable(err) && time.Now().Before(deadline) {
+				sleepUntil(deadline)
+				continue
+			}
+			var apiErr *client.APIError
+			switch {
+			case errors.As(err, &apiErr) && apiErr.Status == 404:
+				return fmt.Errorf("command %s is not known to the server: a wrong id, or one it no longer keeps "+
+					"(commands are kept for a while after they end, and not across a server restart); its outcome is unknown", id)
+			case wait > 0 && errors.Is(err, context.DeadlineExceeded):
+				return fmt.Errorf("no answer about command %s within %s: %w", id, wait, err)
+			}
 			return write(stdout, out, err)
 		}
 		var r struct {
@@ -221,24 +237,59 @@ func commandShow(c *client.Client, stdout io.Writer, output, id string, wait tim
 			return fmt.Errorf("unexpected answer from /commands: %w", err)
 		}
 		if r.Command.Status == "pending" && wait > 0 && time.Now().Before(deadline) {
-			time.Sleep(pollEvery)
+			sleepUntil(deadline)
 			continue
 		}
 		if output == "json" {
-			err = write(stdout, out, nil)
+			if err := write(stdout, out, nil); err != nil {
+				return err
+			}
 		} else {
 			fmt.Fprintf(stdout, "command %s %s: %s\n", r.Command.ID, r.Command.Action, r.Command.Status)
 		}
-		switch {
-		case err != nil:
-			return err
-		case r.Command.Status == "pending" && wait > 0:
-			return fmt.Errorf("command %s still pending after %s", id, wait)
-		case r.Command.Status == "error" || r.Command.Status == "timeout":
+		switch r.Command.Status {
+		case "ok":
+			return nil
+		case "pending":
+			if wait > 0 {
+				return fmt.Errorf("command %s still pending after %s", id, time.Since(start).Round(time.Second))
+			}
+			return nil // asked for the state, not to wait: pending is an answer
+		case "error", "timeout":
 			return fmt.Errorf("command %s ended with %s: %s", id, r.Command.Status, resultMessage(r.Command.Result))
+		default:
+			return fmt.Errorf("command %s has a status svmmctl does not know: %q", id, r.Command.Status)
 		}
-		return nil
 	}
+}
+
+// pollCommand asks for a command once; while waiting, the request ends at the deadline.
+func pollCommand(c *client.Client, id string, wait time.Duration, deadline time.Time) ([]byte, error) {
+	ctx := context.Background()
+	if wait > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	return c.DoContext(ctx, "GET", "/commands/"+url.PathEscape(id), nil)
+}
+
+// retryable is a failure worth asking again about: the network, or a server or proxy that is
+// busy or briefly away. An answer such as 401, 403 or 404 will not change.
+func retryable(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var apiErr *client.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.Status >= 500 || apiErr.Status == 429
+	}
+	return true
+}
+
+// sleepUntil waits pollEvery, or less when the deadline is nearer.
+func sleepUntil(deadline time.Time) {
+	time.Sleep(min(pollEvery, max(time.Until(deadline), 0)))
 }
 
 func resultMessage(raw json.RawMessage) string {
