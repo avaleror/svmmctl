@@ -37,10 +37,13 @@ commands:
   apply [-prune] [-force] [-manager NAME] -f PATH
                               make the workloads of NAME (default svmmctl) match the files;
                               -prune deletes NAME's workloads that have no file
-                              (only with a directory; a single file has no orphans),
+                              (only with a directory; a single file has no orphans;
+                              a directory without any file is refused, exit 5),
                               -force takes over workloads of another manager
-  delete -f FILE | delete workload ID
-                              delete the file's workload, or the given one
+  delete [-force] [-manager NAME] -f FILE | delete [-force] [-manager NAME] workload ID
+                              delete the file's workload, or the given one, when NAME
+                              (default svmmctl) manages it; -force deletes another
+                              manager's; a file in a gitops repository is refused
 
   gitops pull -repo URL [-branch B] [-path DIR] [-state DIR] [-interval D] [-once]
                               keep the branch (default main) applied as manager gitops:REPO_ID,
@@ -228,10 +231,17 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 		opts.diff, opts.orphans = rest[0] == "diff", src.Dir
 		run = func(c *client.Client) error { return reconcile(c, stdout, stderr, src.Files, opts) }
 	case "delete":
-		var path string
-		args, err := subFlags("delete", rest[1:], func(fs *flag.FlagSet) { fs.StringVar(&path, "f", "", "") })
+		var path, manager string
+		var force bool
+		args, err := subFlags("delete", rest[1:], func(fs *flag.FlagSet) {
+			fs.StringVar(&path, "f", "", "")
+			fs.StringVar(&manager, "manager", "svmmctl", "")
+			fs.BoolVar(&force, "force", false, "")
+		})
 		switch {
 		case err != nil:
+		case manager == "":
+			err = errors.New("-manager must not be empty")
 		case path != "" && len(args) == 0:
 			if info, statErr := os.Stat(path); statErr == nil && info.IsDir() {
 				err = errors.New("delete -f takes one file, not a directory")
@@ -253,12 +263,16 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 				fmt.Fprintln(stderr, "svmmctl:", err)
 				return exitRefused
 			}
+			if src.GitOps != "" {
+				fmt.Fprintf(stderr, "svmmctl: %s is in the gitops repository %q: remove the file from the repository instead\n", path, src.GitOps)
+				return exitRefused
+			}
 			for _, f := range src.Files {
 				ids = append(ids, f.ID)
 				names[f.ID] = f.Name
 			}
 		}
-		run = func(c *client.Client) error { return deleteWorkloads(c, stdout, stderr, ids, names, nil) }
+		run = func(c *client.Client) error { return deleteChecked(c, stdout, stderr, ids, names, manager, force) }
 	case "gitops":
 		return gitopsCmd(rest[1:], stdout, stderr, getenv, *output)
 	case "help", "-h", "--help":

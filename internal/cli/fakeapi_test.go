@@ -110,6 +110,8 @@ func TestPruneSendsTheGeneration(t *testing.T) {
 	}
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "web.yaml"), []byte("id: "+idA+"\nname: web\nmemory_mib: 512\nvcpus: 1\n"), 0o600)
+	// A second file stays: a prune of an empty desired state is refused.
+	os.WriteFile(filepath.Join(dir, "db.yaml"), []byte("id: "+idB+"\nname: db\nmemory_mib: 512\nvcpus: 1\n"), 0o600)
 	if code, _, errs := run(t, getenv, "", "apply", "-f", dir); code != 0 {
 		t.Fatalf("apply: %d %s", code, errs)
 	}

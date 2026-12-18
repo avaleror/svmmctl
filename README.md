@@ -52,13 +52,13 @@ svmmctl get workloads                # the workloads: id, name, phase, host, lif
 svmmctl get workload ID              # one workload in JSON
 svmmctl diff -f DIR                  # what apply would change (exit 4 when it would change something)
 svmmctl apply [-prune] [-force] [-manager NAME] -f DIR
-svmmctl delete -f FILE               # or: svmmctl delete workload ID
+svmmctl delete [-force] [-manager NAME] -f FILE   # or: svmmctl delete workload ID
 ```
 
 ### Workloads from files
 
-A workload is one YAML file (`.yaml` or `.yml`); a directory of them, walked recursively, is the
-desired state. `id` (a lower-case uuid) names the workload; every other key is the spec, sent as
+A workload is one YAML file (`.yaml` or `.yml`, any case); a directory of them, walked recursively, is the
+desired state; a symlink to a directory inside it is an error, never skipped. `id` (a lower-case uuid) names the workload; every other key is the spec, sent as
 written: the VM fields of `POST /vms` (`name` is required) plus `placement`, `lifecycle`, `failover`,
 `restart_grace`, `power`, `orphan` and `cloud_init`. Any other key is an error.
 
@@ -82,6 +82,11 @@ Orphans only exist when `-f` names a directory: a single file is not the whole d
 `-prune` with a file is a usage error. Under a directory with a `gitops.yaml` (`repo_id: NAME`),
 found in the directory of `-f` or in a parent up to the one that holds `.git`, the manager is `gitops:NAME` and `apply`
 refuses: `diff` works there, and `svmmctl gitops pull` applies it.
+
+A prune with no workload file at all (a wrong path, a commit that moved the files) is refused with exit 5
+and deletes nothing, in `apply -prune` and in `gitops pull`.
+`delete` deletes only a workload of `-manager` (default `svmmctl`), or another manager's with `-force`;
+`delete -f` refuses a file in a gitops repository: remove the file from the repository instead.
 
 The exit statuses are in the table below: 4 when `diff` found changes, 5 when something was refused (a bad
 file, another manager, a gitops repository, or 409, 412, 422 from the server).
