@@ -85,6 +85,12 @@ type workloadSource struct {
 // loadWorkloads reads every workload file under path (a file or a directory, walked
 // recursively) and checks them all. Any error stops the whole run: nothing is sent.
 func loadWorkloads(path string) (*workloadSource, error) {
+	// Resolve symlinks first: WalkDir does not follow a symlinked root, and the gitops.yaml
+	// above the files must be looked for where they really are.
+	path, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, err
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
@@ -94,12 +100,6 @@ func loadWorkloads(path string) (*workloadSource, error) {
 		root = filepath.Dir(path)
 	}
 	src := &workloadSource{Dir: info.IsDir()}
-	if info.IsDir() {
-		// WalkDir does not follow a symlinked root: resolve it, or the walk finds nothing.
-		if path, err = filepath.EvalSymlinks(path); err != nil {
-			return nil, err
-		}
-	}
 	if src.GitOps, err = findGitOps(root); err != nil {
 		return nil, err
 	}
