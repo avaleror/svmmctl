@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strings"
 	"text/tabwriter"
@@ -29,26 +30,57 @@ commands:
   command [-wait DUR] ID      a command's status; -wait waits while it is pending
   api METHOD PATH [-d -]      any API call; -d - reads a JSON body from stdin
 
+  get workloads               the workloads you can see
+  get workload ID             one workload in JSON
+  diff [-manager NAME] -f PATH
+                              what apply would change; exit 4 when it would change something
+  apply [-prune] [-force] [-manager NAME] -f PATH
+                              make the workloads of NAME (default svmmctl) match the files;
+                              -prune deletes NAME's workloads that have no file
+                              (only with a directory; a single file has no orphans),
+                              -force takes over workloads of another manager
+  delete -f FILE | delete workload ID
+                              delete the file's workload, or the given one
+
+  gitops pull -repo URL [-branch B] [-path DIR] [-state DIR] [-interval D] [-once]
+                              keep the branch (default main) applied as manager gitops:REPO_ID,
+                              with pruning; DIR (default the repo root) holds gitops.yaml;
+                              a round every D (default 1m), or one with -once;
+                              one puller per state directory (default
+                              $XDG_STATE_HOME/svmmctl/gitops)
+  gitops status [-state DIR]  the last round; needs no server and no token
+
+PATH is a workload file (.yaml or .yml, one workload each) or a directory of them, walked
+recursively. Under a directory with a gitops.yaml (repo_id: NAME), found in PATH's directory or a
+parent up to the one that holds .git, the manager is gitops:NAME, and
+apply refuses: use diff there, or let svmmctl gitops pull apply it.
+
 VM is the VM's name (it must match one VM exactly) or AGENT_ID/UUID.
 Flags go before the positional arguments.
+
+exit status: 0 done, 1 the server or the network failed, 2 bad usage,
+3 refused (a bad file, another manager's workload, or 409, 412, 422), 4 diff found changes.
 
 environment:
   SVMM_SERVER      https://host:port of the SVMM server
   SVMM_TOKEN       API token (or SVMM_TOKEN_FILE, a file that holds it)
   SVMM_CA          PEM file of the CA that signed the server certificate
 
-exit status: 0 ok, 1 the request failed, 2 bad usage, 3 the configuration cannot work
+exit status: 0 ok, 1 the request failed, 2 bad usage, 3 the configuration cannot work,
+4 diff found changes, 5 refused (a bad file, another manager, a gitops repository)
 `
 
 // Exit statuses.
 const (
-	exitOK     = 0
-	exitFailed = 1 // the server or the network failed, or the command ended badly
-	exitUsage  = 2 // bad arguments
-	exitConfig = 3 // SVMM_SERVER, the token or the CA cannot work
+	exitOK      = 0
+	exitFailed  = 1 // the server or the network failed, or the command ended badly
+	exitUsage   = 2 // bad arguments
+	exitConfig  = 3 // SVMM_SERVER, the token or the CA cannot work
+	exitChanges = 4 // diff found changes
+	exitRefused = 5 // a file, another manager or a gitops repository refused the change
 )
 
-// Run is svmmctl: it returns the exit status (exitOK, exitFailed, exitUsage, exitConfig).
+// Run is svmmctl: it returns one of the exit statuses above.
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(string) string) int {
 	fs := flag.NewFlagSet("svmmctl", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -149,6 +181,86 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 			}
 			return err
 		}
+	case "get":
+		switch {
+		case len(rest) == 2 && rest[1] == "workloads":
+			run = func(c *client.Client) error { return workloadsTable(c, stdout, *output) }
+		case len(rest) == 3 && rest[1] == "workload" && rest[2] != "":
+			run = func(c *client.Client) error { return workloadShow(c, stdout, rest[2]) }
+		default:
+			return usageError(stderr, "get needs workloads, or workload ID")
+		}
+	case "diff", "apply":
+		var opts reconcileOpts
+		var path string
+		args, err := subFlags(rest[0], rest[1:], func(fs *flag.FlagSet) {
+			fs.StringVar(&path, "f", "", "")
+			fs.StringVar(&opts.manager, "manager", "svmmctl", "")
+			if rest[0] == "apply" {
+				fs.BoolVar(&opts.prune, "prune", false, "")
+				fs.BoolVar(&opts.force, "force", false, "")
+			}
+		})
+		if err == nil && (path == "" || len(args) > 0) {
+			err = fmt.Errorf("%s needs -f PATH and nothing after it", rest[0])
+		}
+		if err == nil && opts.manager == "" {
+			err = errors.New("-manager must not be empty")
+		}
+		if err != nil {
+			return usageError(stderr, err.Error())
+		}
+		src, err := loadWorkloads(path)
+		if err != nil {
+			fmt.Fprintln(stderr, "svmmctl:", err)
+			return exitRefused
+		}
+		if src.GitOps != "" {
+			opts.manager = "gitops:" + src.GitOps
+			if rest[0] == "apply" {
+				fmt.Fprintf(stderr, "svmmctl: %s is the GitOps repository %q: use svmmctl diff, or let svmmctl gitops pull apply it\n", path, src.GitOps)
+				return exitRefused
+			}
+		}
+		if opts.prune && !src.Dir {
+			return usageError(stderr, "-prune needs -f DIRECTORY: a single file is not the whole desired state")
+		}
+		opts.diff, opts.orphans = rest[0] == "diff", src.Dir
+		run = func(c *client.Client) error { return reconcile(c, stdout, stderr, src.Files, opts) }
+	case "delete":
+		var path string
+		args, err := subFlags("delete", rest[1:], func(fs *flag.FlagSet) { fs.StringVar(&path, "f", "", "") })
+		switch {
+		case err != nil:
+		case path != "" && len(args) == 0:
+			if info, statErr := os.Stat(path); statErr == nil && info.IsDir() {
+				err = errors.New("delete -f takes one file, not a directory")
+			}
+		case path == "" && len(args) == 2 && args[0] == "workload" && args[1] != "":
+		default:
+			err = errors.New("delete needs -f FILE, or workload ID")
+		}
+		if err != nil {
+			return usageError(stderr, err.Error())
+		}
+		var ids []string
+		names := map[string]string{}
+		if path == "" {
+			ids = args[1:]
+		} else {
+			src, err := loadWorkloads(path)
+			if err != nil {
+				fmt.Fprintln(stderr, "svmmctl:", err)
+				return exitRefused
+			}
+			for _, f := range src.Files {
+				ids = append(ids, f.ID)
+				names[f.ID] = f.Name
+			}
+		}
+		run = func(c *client.Client) error { return deleteWorkloads(c, stdout, stderr, ids, names, nil) }
+	case "gitops":
+		return gitopsCmd(rest[1:], stdout, stderr, getenv, *output)
 	case "help", "-h", "--help":
 		fmt.Fprint(stdout, usage)
 		return 0
@@ -156,19 +268,29 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 		return usageError(stderr, fmt.Sprintf("unknown command %q", rest[0]))
 	}
 
-	c, err := client.New(client.Config{
-		Server: getenv("SVMM_SERVER"), Token: getenv("SVMM_TOKEN"),
-		TokenFile: getenv("SVMM_TOKEN_FILE"), CAFile: getenv("SVMM_CA"),
-	})
+	c, err := newClient(getenv)
 	if err != nil {
 		fmt.Fprintln(stderr, "svmmctl:", err)
 		return exitConfig
 	}
 	if err := run(c); err != nil {
-		fmt.Fprintln(stderr, "svmmctl:", err)
-		return exitFailed
+		var exit *exitError
+		if !errors.As(err, &exit) {
+			exit = &exitError{code: exitFailed, msg: err.Error()}
+		}
+		if exit.msg != "" {
+			fmt.Fprintln(stderr, "svmmctl:", exit.msg)
+		}
+		return exit.code
 	}
 	return exitOK
+}
+
+func newClient(getenv func(string) string) (*client.Client, error) {
+	return client.New(client.Config{
+		Server: getenv("SVMM_SERVER"), Token: getenv("SVMM_TOKEN"),
+		TokenFile: getenv("SVMM_TOKEN_FILE"), CAFile: getenv("SVMM_CA"),
+	})
 }
 
 func usageError(stderr io.Writer, msg string) int {

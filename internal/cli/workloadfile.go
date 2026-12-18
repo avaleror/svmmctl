@@ -1,0 +1,261 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// workloadFile is one workload read from a .yaml or .yml file: its id and the spec to send.
+type workloadFile struct {
+	Path string
+	ID   string
+	Name string
+	Spec map[string]any // every key but id, as written, after a round trip through JSON
+}
+
+// fileSchema lists the keys a workload file may hold; the strict decoder refuses any other.
+type fileSchema struct {
+	ID          string         `yaml:"id"`
+	Name        string         `yaml:"name"`
+	MemoryMiB   *int           `yaml:"memory_mib"`
+	VCPUs       *int           `yaml:"vcpus"`
+	OSVariant   string         `yaml:"os_variant"`
+	Firmware    string         `yaml:"firmware"`
+	DiskKind    string         `yaml:"disk_kind"`
+	DiskSizeGiB *int           `yaml:"disk_size_gib"`
+	Pool        string         `yaml:"pool"`
+	DiskPath    string         `yaml:"disk_path"`
+	SourceKind  string         `yaml:"source_kind"`
+	SourcePath  string         `yaml:"source_path"`
+	Network     string         `yaml:"network"`
+	VNC         *bool          `yaml:"vnc"`
+	Serial      *bool          `yaml:"serial"`
+	Tuning      map[string]any `yaml:"tuning"`
+	Placement   *struct {
+		Pinned       string         `yaml:"pinned"`
+		Cluster      string         `yaml:"cluster"`
+		HostSelector map[string]any `yaml:"host_selector"`
+	} `yaml:"placement"`
+	Lifecycle    string `yaml:"lifecycle"`
+	Failover     string `yaml:"failover"`
+	RestartGrace *int   `yaml:"restart_grace"`
+	Power        string `yaml:"power"`
+	Orphan       string `yaml:"orphan"`
+	CloudInit    *struct {
+		UserData      string `yaml:"user_data"`
+		MetaData      string `yaml:"meta_data"`
+		NetworkConfig string `yaml:"network_config"`
+	} `yaml:"cloud_init"`
+}
+
+// notFoundIn turns the decoder's "field x not found in type struct {...}" into plain words.
+var notFoundIn = regexp.MustCompile(` not found in type .*$`)
+
+var workloadID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+var fileEnums = []struct {
+	key     string
+	value   func(*fileSchema) string
+	allowed []string
+}{
+	{"lifecycle", func(s *fileSchema) string { return s.Lifecycle }, []string{"create", "libvirt-autostart", "cluster"}},
+	{"failover", func(s *fileSchema) string { return s.Failover }, []string{"none", "on_goodbye", "on_loss"}},
+	{"power", func(s *fileSchema) string { return s.Power }, []string{"running", "stopped"}},
+	{"orphan", func(s *fileSchema) string { return s.Orphan }, []string{"enforce", "strict"}},
+}
+
+// workloadSource is what -f names: the workload files and the manager they belong to.
+type workloadSource struct {
+	Files  []workloadFile
+	GitOps string // the repo_id of the gitops.yaml in -f's directory or a parent, or ""
+	Dir    bool   // -f named a directory: the files are the whole desired state
+}
+
+// loadWorkloads reads every workload file under path (a file or a directory, walked
+// recursively) and checks them all. Any error stops the whole run: nothing is sent.
+func loadWorkloads(path string) (*workloadSource, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	root := path
+	if !info.IsDir() {
+		root = filepath.Dir(path)
+	}
+	src := &workloadSource{Dir: info.IsDir()}
+	if src.GitOps, err = findGitOps(root); err != nil {
+		return nil, err
+	}
+	var paths []string
+	if info.IsDir() {
+		err = filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			// .git, .github and the like hold YAML that is not a workload.
+			if d.IsDir() && p != path && strings.HasPrefix(d.Name(), ".") {
+				return fs.SkipDir
+			}
+			if !d.IsDir() && isWorkloadFile(p) && !isGitOpsFile(p) {
+				paths = append(paths, p)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		paths = []string{path}
+	}
+	seen := map[string]string{}
+	for _, p := range paths {
+		w, err := readWorkloadFile(p)
+		if err != nil {
+			return nil, err
+		}
+		if other, dup := seen[w.ID]; dup {
+			return nil, fmt.Errorf("%s and %s both hold workload %s", other, p, w.ID)
+		}
+		seen[w.ID] = p
+		src.Files = append(src.Files, *w)
+	}
+	return src, nil
+}
+
+func isWorkloadFile(p string) bool {
+	ext := filepath.Ext(p)
+	return ext == ".yaml" || ext == ".yml"
+}
+
+func isGitOpsFile(p string) bool {
+	b := filepath.Base(p)
+	return b == "gitops.yaml" || b == "gitops.yml"
+}
+
+// findGitOps looks for a gitops.yaml in dir and then in its parents, up to the filesystem root
+// or the first directory that holds .git, and returns its repo_id, or "" when there is none.
+func findGitOps(dir string) (string, error) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	for {
+		repo, err := readGitOps(dir)
+		if repo != "" || err != nil {
+			return repo, err
+		}
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+			return "", nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", nil
+		}
+		dir = parent
+	}
+}
+
+// readGitOps returns the repo_id of dir/gitops.yaml, or "" when there is no such file.
+func readGitOps(dir string) (string, error) {
+	for _, name := range []string{"gitops.yaml", "gitops.yml"} {
+		p := filepath.Join(dir, name)
+		b, err := os.ReadFile(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		var g struct {
+			RepoID string `yaml:"repo_id"`
+		}
+		if err := yaml.Unmarshal(b, &g); err != nil || g.RepoID == "" {
+			return "", fmt.Errorf("%s: needs repo_id: NAME", p)
+		}
+		return g.RepoID, nil
+	}
+	return "", nil
+}
+
+func readWorkloadFile(p string) (*workloadFile, error) {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil, err
+	}
+	var s fileSchema
+	if err := decodeOne(b, &s, true); err != nil {
+		return nil, fmt.Errorf("%s: %v", p, err)
+	}
+	if err := checkSchema(&s); err != nil {
+		return nil, fmt.Errorf("%s: %v", p, err)
+	}
+	var raw map[string]any
+	if err := decodeOne(b, &raw, false); err != nil {
+		return nil, fmt.Errorf("%s: %v", p, err)
+	}
+	delete(raw, "id")
+	j, err := json.Marshal(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s: cannot be sent as JSON: %v", p, err)
+	}
+	spec := map[string]any{}
+	if err := json.Unmarshal(j, &spec); err != nil {
+		return nil, fmt.Errorf("%s: %v", p, err)
+	}
+	return &workloadFile{Path: p, ID: s.ID, Name: s.Name, Spec: spec}, nil
+}
+
+// decodeOne decodes the single YAML document in b; strict refuses keys v does not know.
+func decodeOne(b []byte, v any, strict bool) error {
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(strict)
+	if err := dec.Decode(v); err != nil {
+		if errors.Is(err, io.EOF) {
+			return errors.New("empty file")
+		}
+		var te *yaml.TypeError
+		if errors.As(err, &te) {
+			for i, e := range te.Errors {
+				te.Errors[i] = notFoundIn.ReplaceAllString(e, " is not an allowed key")
+			}
+		}
+		return err
+	}
+	var more any
+	if err := dec.Decode(&more); !errors.Is(err, io.EOF) {
+		return errors.New("holds more than one YAML document: one workload per file")
+	}
+	return nil
+}
+
+func checkSchema(s *fileSchema) error {
+	switch {
+	case s.ID == "":
+		return errors.New("id is required")
+	case !workloadID.MatchString(s.ID):
+		return fmt.Errorf("id %q is not a lower-case uuid (8-4-4-4-12)", s.ID)
+	case strings.TrimSpace(s.Name) == "":
+		return errors.New("name is required")
+	case s.Placement != nil && s.Placement.Pinned != "" && (s.Placement.Cluster != "" || s.Placement.HostSelector != nil):
+		return errors.New("placement is either pinned or cluster with host_selector, not both")
+	case s.RestartGrace != nil && *s.RestartGrace < 0:
+		return errors.New("restart_grace must not be negative")
+	}
+	for _, e := range fileEnums {
+		if v := e.value(s); v != "" && !slices.Contains(e.allowed, v) {
+			return fmt.Errorf("%s %q is not one of %s", e.key, v, strings.Join(e.allowed, ", "))
+		}
+	}
+	return nil
+}

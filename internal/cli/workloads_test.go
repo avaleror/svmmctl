@@ -1,0 +1,138 @@
+package cli_test
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// These tests use the contract's fake server (contract_workloads_test.go).
+
+func TestUnknownKeyIsNamedInPlainWords(t *testing.T) {
+	f := newFake()
+	dir := t.TempDir()
+	writeFile(t, dir, "a.yaml", wlYAML(idA, "web", 1024)+"placement2: x\n")
+	code, _, errs := svmmctl(t, fakeEnv(t, f), "diff", "-f", dir)
+	if code != 5 || !strings.Contains(errs, "a.yaml") || !strings.Contains(errs, "placement2 is not an allowed key") {
+		t.Fatalf("code=%d err=%q", code, errs)
+	}
+}
+
+func TestNestedUnknownKeyIsRefused(t *testing.T) {
+	f := newFake()
+	dir := t.TempDir()
+	writeFile(t, dir, "a.yaml", strings.Replace(wlYAML(idA, "web", 1024), "pinned: h1", "pinned: h1\n  pinnned: h2", 1))
+	if code, _, errs := svmmctl(t, fakeEnv(t, f), "apply", "-f", dir); code != 5 || !strings.Contains(errs, "pinnned") {
+		t.Fatalf("code=%d err=%q", code, errs)
+	}
+}
+
+func TestTwoDocumentsInOneFileAreRefused(t *testing.T) {
+	f := newFake()
+	dir := t.TempDir()
+	writeFile(t, dir, "a.yaml", wlYAML(idA, "web", 1024)+"---\n"+wlYAML(idB, "db", 1024))
+	if code, _, _ := svmmctl(t, fakeEnv(t, f), "apply", "-f", dir); code != 5 || len(f.writes) != 0 {
+		t.Fatalf("code=%d writes=%v", code, f.writes)
+	}
+}
+
+func TestARefusalWinsOverChangesInDiff(t *testing.T) {
+	f := newFake()
+	dir := t.TempDir()
+	writeFile(t, dir, "a.yaml", wlYAML(idA, "web", 1024))
+	writeFile(t, dir, "b.yaml", wlYAML(idB, "db", 1024))
+	f.seed(idB, "someone", map[string]any{"name": "db"})
+	code, out, _ := svmmctl(t, fakeEnv(t, f), "diff", "-f", dir)
+	if code != 5 || !strings.Contains(out, idA+" web: create") || !strings.Contains(out, "managed by someone") {
+		t.Fatalf("code=%d out=%q", code, out)
+	}
+}
+
+func TestDiffUnderAnotherManagerSeesItsOwnOrphans(t *testing.T) {
+	f := newFake()
+	dir := t.TempDir()
+	writeFile(t, dir, "a.yaml", wlYAML(idA, "web", 1024))
+	f.seed(idB, "team", map[string]any{"name": "old"})
+	f.seed(idC, "svmmctl", map[string]any{"name": "mine"})
+	code, out, _ := svmmctl(t, fakeEnv(t, f), "diff", "-manager", "team", "-f", dir)
+	if code != 4 || !strings.Contains(out, idB+" old: orphan") || strings.Contains(out, idC) {
+		t.Fatalf("code=%d out=%q", code, out)
+	}
+}
+
+func TestSingleFileApplyAndUsage(t *testing.T) {
+	f := newFake()
+	env := fakeEnv(t, f)
+	dir := t.TempDir()
+	p := writeFile(t, dir, "a.yaml", wlYAML(idA, "web", 1024))
+	if code, out, _ := svmmctl(t, env, "apply", "-f", p); code != 0 || out != idA+" web: created\n" {
+		t.Fatalf("code=%d out=%q", code, out)
+	}
+	for _, args := range [][]string{{"apply"}, {"apply", "-f", p, "extra"}, {"delete", "-f", dir}, {"delete"}, {"get"}, {"diff", "-prune", "-f", p}} {
+		if code, _, _ := svmmctl(t, env, args...); code != 2 {
+			t.Fatalf("%v: code=%d", args, code)
+		}
+	}
+}
+
+func TestASingleFileHasNoOrphansAndCannotPrune(t *testing.T) {
+	f := newFake()
+	env := fakeEnv(t, f)
+	p := writeFile(t, t.TempDir(), "a.yaml", wlYAML(idA, "web", 1024))
+	f.seed(idB, "svmmctl", map[string]any{"name": "db"})
+	f.seed(idC, "svmmctl", map[string]any{"name": "cache"})
+
+	if code, _, _ := svmmctl(t, env, "apply", "-prune", "-f", p); code != 2 || len(f.writes) != 0 {
+		t.Fatalf("-prune with a file: code=%d writes=%v", code, f.writes)
+	}
+	code, out, _ := svmmctl(t, env, "apply", "-f", p)
+	if code != 0 || strings.Contains(out, "orphan") || f.wl[idB] == nil || f.wl[idC] == nil {
+		t.Fatalf("apply a file: code=%d out=%q", code, out)
+	}
+	if code, out, _ := svmmctl(t, env, "diff", "-f", p); code != 0 || strings.Contains(out, "orphan") {
+		t.Fatalf("diff a file: code=%d out=%q", code, out)
+	}
+}
+
+func TestGitOpsIsFoundInAParentDirectory(t *testing.T) {
+	f := newFake()
+	env := fakeEnv(t, f)
+	repo := t.TempDir()
+	writeFile(t, repo, "gitops.yaml", "repo_id: lab\n")
+	writeFile(t, repo, ".git/HEAD", "ref: refs/heads/main\n")
+	p := writeFile(t, repo, "vms/web.yaml", wlYAML(idA, "web", 1024))
+	writeFile(t, repo, "vms/db/gitops.yml", "repo_id: other\n") // never read as a workload
+
+	for _, target := range []string{filepath.Dir(p), p} {
+		if code, _, errs := svmmctl(t, env, "apply", "-force", "-f", target); code != 5 || len(f.writes) != 0 || !strings.Contains(errs, "diff") {
+			t.Fatalf("apply -f %s: code=%d err=%q", target, code, errs)
+		}
+	}
+	if code, out, errs := svmmctl(t, env, "diff", "-f", repo); code != 4 || !strings.Contains(out, idA+" web: create") {
+		t.Fatalf("diff: code=%d out=%q err=%q", code, out, errs)
+	}
+}
+
+func TestGitOpsSearchStopsAtTheGitDirectory(t *testing.T) {
+	f := newFake()
+	outer := t.TempDir()
+	writeFile(t, outer, "gitops.yaml", "repo_id: lab\n")
+	writeFile(t, outer, "proj/.git/HEAD", "ref: refs/heads/main\n")
+	p := writeFile(t, outer, "proj/a.yaml", wlYAML(idA, "web", 1024))
+	if code, _, errs := svmmctl(t, fakeEnv(t, f), "apply", "-f", p); code != 0 || f.wl[idA].ManagedBy != "svmmctl" {
+		t.Fatalf("code=%d err=%q", code, errs)
+	}
+}
+
+func TestDotDirectoriesAreNotWorkloads(t *testing.T) {
+	f := newFake()
+	env := fakeEnv(t, f)
+	dir := t.TempDir()
+	writeFile(t, dir, "vms/web.yaml", wlYAML(idA, "web", 1024))
+	writeFile(t, dir, ".github/workflows/ci.yml", "on: push\njobs: {}\n")
+	writeFile(t, dir, ".hidden/b.yaml", wlYAML(idB, "db", 1024))
+	code, out, errs := svmmctl(t, env, "apply", "-f", dir)
+	if code != 0 || len(f.wl) != 1 || f.wl[idA] == nil {
+		t.Fatalf("code=%d store=%v out=%q err=%q", code, f.wl, out, errs)
+	}
+}

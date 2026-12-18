@@ -48,7 +48,43 @@ svmmctl vm show web-1                # one VM in JSON; a VM is its name or AGENT
 svmmctl vm start -wait 2m web-1      # power actions: start, stop, force_stop, reboot, pause, resume
 svmmctl command -wait 1m ID          # the state and the result of a command
 svmmctl api GET /vms                 # any API call: method, path and, when it takes one, a JSON body
+svmmctl get workloads                # the workloads: id, name, phase, host, lifecycle, manager
+svmmctl get workload ID              # one workload in JSON
+svmmctl diff -f DIR                  # what apply would change (exit 4 when it would change something)
+svmmctl apply [-prune] [-force] [-manager NAME] -f DIR
+svmmctl delete -f FILE               # or: svmmctl delete workload ID
 ```
+
+### Workloads from files
+
+A workload is one YAML file (`.yaml` or `.yml`); a directory of them, walked recursively, is the
+desired state. `id` (a lower-case uuid) names the workload; every other key is the spec, sent as
+written: the VM fields of `POST /vms` (`name` is required) plus `placement`, `lifecycle`, `failover`,
+`restart_grace`, `power`, `orphan` and `cloud_init`. Any other key is an error.
+
+```yaml
+id: 7c9e6679-7425-40de-944b-e07fc1f90ae7
+name: web
+memory_mib: 2048
+vcpus: 2
+placement:
+  pinned: HOST_UUID
+lifecycle: libvirt-autostart
+power: running
+```
+
+Every file is checked before any request: one bad file or a duplicate `id` stops the run. `apply`
+creates what is missing, replaces what differs (with the generation it just read, so it never
+overwrites a change it has not seen) and leaves the rest. Each workload belongs to a manager
+(`-manager`, default `svmmctl`): a workload of another manager is refused unless `-force`, and the
+workloads of this manager that have no file are reported as orphans and deleted only with `-prune`.
+Orphans only exist when `-f` names a directory: a single file is not the whole desired state, so
+`-prune` with a file is a usage error. Under a directory with a `gitops.yaml` (`repo_id: NAME`),
+found in the directory of `-f` or in a parent up to the one that holds `.git`, the manager is `gitops:NAME` and `apply`
+refuses: `diff` works there, and `svmmctl gitops pull` applies it.
+
+The exit statuses are in the table below: 4 when `diff` found changes, 5 when something was refused (a bad
+file, another manager, a gitops repository, or 409, 412, 422 from the server).
 
 Most changes are asynchronous: the server answers `202` with a command, and the command's result comes
 later. `svmmctl` prints the command and, when asked to, waits until it is `ok`, `error` or `timeout`.
@@ -61,14 +97,67 @@ Errors from the server (`401`, `403`, `404`, `409`, `422`, `503`) are shown with
 | 1 | the request failed, or the command ended in `error` or `timeout` |
 | 2 | bad usage: unknown command, wrong arguments |
 | 3 | the configuration cannot work: no `SVMM_SERVER`, not `https`, no token, an unreadable token or CA file |
+| 4 | `diff` found changes |
+| 5 | refused: a bad file, another manager's workload, a gitops repository, or `409`, `412`, `422` |
 
 The reference of what the API offers is `docs/rest_api.yaml` in the
 SVMM workspace; the wiki page *REST API* has examples with `curl`.
 
+## GitOps
+
+`svmmctl gitops pull` keeps a git branch applied to SVMM. A repository (or a directory of it, named
+by `-path`) holds workload files and, at its root, a `gitops.yaml`:
+
+```
+vms/
+  gitops.yaml      repo_id: lab
+  web.yaml
+  db/postgres.yaml
+```
+
+`repo_id` (`[a-z0-9-]+`) names the manager: `gitops:lab`. Each round fetches the branch into a
+disposable checkout and applies the directory as `apply -prune` would, so a file removed from git
+deletes its workload; workloads of other managers are left alone. A missing or bad `gitops.yaml`
+refuses the round.
+
+```
+svmmctl gitops pull -repo https://git.example.com/infra/vms.git -branch main -path vms -once
+svmmctl gitops status
+```
+
+Without `-once` a round runs every `-interval` (default `1m`) until SIGINT or SIGTERM. The state
+directory (`-state`, default `$XDG_STATE_HOME/svmmctl/gitops`) holds the checkout, a lock (one puller
+per state directory: a second one exits 5) and `status.json`, the last round, which
+`svmmctl gitops status` prints without a server or a token. Git runs as the `git` binary, with the
+credentials it already knows; user and password in `-repo` are left out of output and status.
+
+[`contrib/svmmctl-gitops.service`](contrib/svmmctl-gitops.service) is an example systemd unit. Give
+it the token of a service account made for gitops, in `SVMM_TOKEN_FILE`, not a person's token:
+everything it writes is then attributed to the repository.
+
+## Demo without a server
+
+`svmm-fakeapi` serves the Workloads API in memory over HTTPS, so `get`, `diff`, `apply` and
+`gitops pull` can be shown before an SVMM server has `/workloads`. Its reconciler only pretends: a
+workload is `running` (or `stopped` when `power: stopped`) on its pinned host, and no VM is made.
+Nothing is kept after it stops (Ctrl-C).
+
+```sh
+go build -o . ./cmd/...
+openssl rand -hex 16 > /tmp/svmm-token
+./svmm-fakeapi -token-file /tmp/svmm-token -ca-out /tmp/svmm-ca.pem &   # listens on 127.0.0.1:4443
+export SVMM_SERVER=https://localhost:4443 SVMM_TOKEN_FILE=/tmp/svmm-token SVMM_CA=/tmp/svmm-ca.pem
+./svmmctl apply -f internal/fakeapi/testdata/
+./svmmctl get workloads
+```
+
+It makes a new self-signed certificate (for `localhost`, `127.0.0.1` and the host of `-listen`) at each
+start and writes it to `-ca-out`. The token is read from `-token-file`, never from the command line.
+
 ## Building
 
-`svmmctl` is a Go program that uses only the standard library, so building it needs Go and nothing
-else (no libvirt headers, unlike the agent).
+`svmmctl` is a Go program that uses the standard library and one YAML module
+(`go.yaml.in/yaml/v3`), so building it needs Go and nothing else (no libvirt headers, unlike the agent).
 
 ## License
 
