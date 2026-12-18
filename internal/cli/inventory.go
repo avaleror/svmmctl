@@ -201,8 +201,8 @@ func vmPower(c *client.Client, stdout io.Writer, output, action, ref string, wai
 		if output == "json" {
 			return write(stdout, out, nil)
 		}
-		fmt.Fprintf(stdout, "%s sent: command %s\n", action, r.Command.ID)
-		return nil
+		_, err := fmt.Fprintf(stdout, "%s sent: command %s\n", action, r.Command.ID)
+		return err
 	}
 	return commandShow(c, stdout, output, r.Command.ID, wait)
 }
@@ -244,8 +244,8 @@ func commandShow(c *client.Client, stdout io.Writer, output, id string, wait tim
 			if err := write(stdout, out, nil); err != nil {
 				return err
 			}
-		} else {
-			fmt.Fprintf(stdout, "command %s %s: %s\n", r.Command.ID, r.Command.Action, r.Command.Status)
+		} else if _, err := fmt.Fprintf(stdout, "command %s %s: %s\n", r.Command.ID, r.Command.Action, r.Command.Status); err != nil {
+			return err
 		}
 		switch r.Command.Status {
 		case "ok":
@@ -305,13 +305,26 @@ func resultMessage(raw json.RawMessage) string {
 
 // write prints an answer body, or returns err without printing the error body.
 func write(stdout io.Writer, out []byte, err error) error {
-	if err == nil && len(out) > 0 {
-		stdout.Write(out)
-		if out[len(out)-1] != '\n' {
-			fmt.Fprintln(stdout)
-		}
+	if err != nil {
+		return err
 	}
-	return err
+	return emit(stdout, out)
+}
+
+// emit prints a body with a final newline. A failed write is an error: a full disk or a closed
+// pipe must not end in exit 0 with the answer lost.
+func emit(stdout io.Writer, out []byte) error {
+	if len(out) == 0 {
+		return nil
+	}
+	if _, err := stdout.Write(out); err != nil {
+		return err
+	}
+	if out[len(out)-1] != '\n' {
+		_, err := fmt.Fprintln(stdout)
+		return err
+	}
+	return nil
 }
 
 func dash(s string) string {

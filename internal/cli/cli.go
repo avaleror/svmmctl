@@ -143,11 +143,9 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 		}
 		run = func(c *client.Client) error {
 			out, err := c.Do(method, p, body)
-			if len(out) > 0 {
-				stdout.Write(out)
-				if out[len(out)-1] != '\n' {
-					fmt.Fprintln(stdout)
-				}
+			// The body is printed on errors too: it is the server's explanation.
+			if werr := emit(stdout, out); err == nil {
+				err = werr
 			}
 			return err
 		}
@@ -195,6 +193,9 @@ func apiArgs(args []string, stdin io.Reader) (method, p string, body []byte, err
 	if len(args) == 4 {
 		if body, err = io.ReadAll(stdin); err != nil {
 			return "", "", nil, err
+		}
+		if !json.Valid(body) {
+			return "", "", nil, errors.New("the body on stdin is not valid JSON")
 		}
 	}
 	return method, p, body, nil
