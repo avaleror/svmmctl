@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -101,6 +102,7 @@ func TestCheckPath(t *testing.T) {
 		"/me": true, "/vms/a/b": true, "/commands?limit=5": true, "/vms/": true,
 		"me": false, "//evil.example/x": false, "/vms/../tokens": false, "/./me": false,
 		"https://evil.example/x": false, `/a\b`: false,
+		"/vms/a%20b/u": true, "/vms/%2e%2e/tokens": false, "/vms/%2E%2E/tokens": false, "/vms/%zz": false,
 	} {
 		if err := client.CheckPath(p); (err == nil) != ok {
 			t.Errorf("CheckPath(%q) = %v, want ok=%v", p, err, ok)
@@ -113,5 +115,42 @@ func TestBodyMustBeJSON(t *testing.T) {
 	c, _ := client.New(cfg)
 	if _, err := c.Do("POST", "/clusters", []byte("{not json")); err == nil {
 		t.Fatal("invalid JSON body was sent")
+	}
+}
+
+func TestEscapedSegmentsAreSentAsWritten(t *testing.T) {
+	var got string
+	cfg := server(t, func(w http.ResponseWriter, r *http.Request) {
+		got = r.URL.EscapedPath()
+		io.WriteString(w, `{}`)
+	})
+	c, _ := client.New(cfg)
+	// What a caller builds with url.PathEscape, and what a user types for svmmctl api.
+	if _, err := c.Do("GET", "/vms/"+url.PathEscape("a b?c")+"/u", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got != "/api/v1/vms/a%20b%3Fc/u" {
+		t.Errorf("path %q, want /api/v1/vms/a%%20b%%3Fc/u (escaped once)", got)
+	}
+}
+
+func TestRefusedFieldsAreInTheError(t *testing.T) {
+	cfg := server(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(422)
+		io.WriteString(w, `{"error":{"code":"invalid","message":"The request is not valid.","fields":{"state":"unknown state","name":["is required"]}}}`)
+	})
+	c, _ := client.New(cfg)
+	_, err := c.Do("GET", "/vms?state=bogus", nil)
+	want := "422 invalid: The request is not valid. (name is required; state unknown state)"
+	if err == nil || err.Error() != want {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+}
+
+func TestConfigErrorsAreConfigErrors(t *testing.T) {
+	_, err := client.New(client.Config{Server: "http://svmm.example", Token: "t"})
+	var cfgErr *client.ConfigError
+	if !errors.As(err, &cfgErr) {
+		t.Fatalf("err = %v, want a ConfigError", err)
 	}
 }

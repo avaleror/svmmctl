@@ -23,9 +23,19 @@ environment:
   SVMM_SERVER      https://host:port of the SVMM server
   SVMM_TOKEN       API token (or SVMM_TOKEN_FILE, a file that holds it)
   SVMM_CA          PEM file of the CA that signed the server certificate
+
+exit status: 0 ok, 1 the request failed, 2 bad usage, 3 the configuration cannot work
 `
 
-// Run is svmmctl: it returns the exit status. 0 ok, 1 the server or the network failed, 2 bad usage.
+// Exit statuses.
+const (
+	exitOK     = 0
+	exitFailed = 1 // the server or the network failed, or the command ended badly
+	exitUsage  = 2 // bad arguments
+	exitConfig = 3 // SVMM_SERVER, the token or the CA cannot work
+)
+
+// Run is svmmctl: it returns the exit status (exitOK, exitFailed, exitUsage, exitConfig).
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(string) string) int {
 	fs := flag.NewFlagSet("svmmctl", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -79,13 +89,13 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, "svmmctl:", err)
-		return 2
+		return exitConfig
 	}
 	if err := run(c); err != nil {
 		fmt.Fprintln(stderr, "svmmctl:", err)
-		return 1
+		return exitFailed
 	}
-	return 0
+	return exitOK
 }
 
 func usageError(stderr io.Writer, msg string) int {

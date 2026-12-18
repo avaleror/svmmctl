@@ -3,6 +3,7 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"sort"
 	"strings"
 	"time"
 )
@@ -32,11 +34,16 @@ type Client struct {
 	http  *http.Client
 }
 
-// APIError is an answer of 400 or more, with the server's own code and message when it sent them.
+// maxBody is the largest answer read; a bigger one is an error rather than cut short.
+const maxBody = 64 << 20
+
+// APIError is an answer of 300 or more, with the server's own code, message and, for a 422, the
+// fields it refused, when it sent them.
 type APIError struct {
 	Status  int
 	Code    string
 	Message string
+	Fields  map[string]any
 }
 
 func (e *APIError) Error() string {
@@ -44,14 +51,58 @@ func (e *APIError) Error() string {
 	if msg == "" {
 		msg = http.StatusText(e.Status)
 	}
+	if len(e.Fields) > 0 {
+		names := make([]string, 0, len(e.Fields))
+		for k := range e.Fields {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		parts := make([]string, 0, len(names))
+		for _, k := range names {
+			parts = append(parts, fmt.Sprintf("%s %s", k, fieldText(e.Fields[k])))
+		}
+		msg += " (" + strings.Join(parts, "; ") + ")"
+	}
 	if e.Code != "" {
 		return fmt.Sprintf("%d %s: %s", e.Status, e.Code, msg)
 	}
 	return fmt.Sprintf("%d: %s", e.Status, msg)
 }
 
+// fieldText prints one refused field: a string as it is, a list joined, anything else as JSON.
+func fieldText(v any) string {
+	switch t := v.(type) {
+	case string:
+		return t
+	case []any:
+		parts := make([]string, 0, len(t))
+		for _, x := range t {
+			parts = append(parts, fieldText(x))
+		}
+		return strings.Join(parts, ", ")
+	default:
+		b, _ := json.Marshal(t)
+		return string(b)
+	}
+}
+
+// ConfigError is a configuration that cannot work (no server, no token, an unreadable file),
+// told apart from a usage mistake and from a failed request.
+type ConfigError struct{ Err error }
+
+func (e *ConfigError) Error() string { return e.Err.Error() }
+func (e *ConfigError) Unwrap() error { return e.Err }
+
 // New checks cfg and builds a client. Only https is accepted: the token must never travel in clear.
 func New(cfg Config) (*Client, error) {
+	c, err := build(cfg)
+	if err != nil {
+		return nil, &ConfigError{Err: err}
+	}
+	return c, nil
+}
+
+func build(cfg Config) (*Client, error) {
 	if cfg.Server == "" {
 		return nil, errors.New("no server: set SVMM_SERVER, for example https://svmm.example.com:4443")
 	}
@@ -101,27 +152,43 @@ func New(cfg Config) (*Client, error) {
 	}, nil
 }
 
-// CheckPath accepts an API path such as /vms or /commands/ID?x=1, relative to /api/v1.
+// CheckPath accepts an API path such as /vms or /commands/ID?x=1, relative to /api/v1. The path
+// is taken as already escaped (a segment escaped with url.PathEscape, or %20 typed by hand), and
+// is checked both as written and unescaped, so %2e%2e cannot climb out of /api/v1 either.
 func CheckPath(p string) error {
 	raw, _, _ := strings.Cut(p, "?")
-	if !strings.HasPrefix(raw, "/") || strings.Contains(raw, "//") || strings.Contains(raw, "\\") {
-		return fmt.Errorf("API path %q must start with / and be relative to /api/v1", p)
+	plain, err := url.PathUnescape(raw)
+	if err != nil {
+		return fmt.Errorf("API path %q is not correctly escaped", p)
 	}
-	if path.Clean(raw) != strings.TrimSuffix(raw, "/") && raw != "/" {
-		return fmt.Errorf("API path %q must not contain . or .. segments", p)
+	for _, s := range []string{raw, plain} {
+		if !strings.HasPrefix(s, "/") || strings.Contains(s, "//") || strings.Contains(s, "\\") {
+			return fmt.Errorf("API path %q must start with / and be relative to /api/v1", p)
+		}
+		if path.Clean(s) != strings.TrimSuffix(s, "/") && s != "/" {
+			return fmt.Errorf("API path %q must not contain . or .. segments", p)
+		}
 	}
 	return nil
 }
 
 // Do sends one request and returns the answer body. A JSON body is sent when body is not nil.
-// Answers of 300 or more come back as *APIError; redirects are never followed.
+// Answers of 300 or more come back as *APIError; redirects are never followed. p is an escaped
+// path (see CheckPath): it is sent as written, not escaped a second time.
 func (c *Client) Do(method, p string, body []byte) ([]byte, error) {
+	return c.DoContext(context.Background(), method, p, body)
+}
+
+// DoContext is Do bounded by ctx, for a caller with its own deadline.
+func (c *Client) DoContext(ctx context.Context, method, p string, body []byte) ([]byte, error) {
 	if err := CheckPath(p); err != nil {
 		return nil, err
 	}
 	raw, query, _ := strings.Cut(p, "?")
+	plain, _ := url.PathUnescape(raw) // CheckPath has checked it
 	u := *c.base
-	u.Path += raw
+	u.RawPath = c.base.EscapedPath() + raw
+	u.Path += plain
 	u.RawQuery = query
 	var rd io.Reader
 	if body != nil {
@@ -130,7 +197,7 @@ func (c *Client) Do(method, p string, body []byte) ([]byte, error) {
 		}
 		rd = bytes.NewReader(body)
 	}
-	req, err := http.NewRequest(method, u.String(), rd)
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), rd)
 	if err != nil {
 		return nil, err
 	}
@@ -144,17 +211,23 @@ func (c *Client) Do(method, p string, body []byte) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	out, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	out, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(out) > maxBody {
+		return nil, fmt.Errorf("the answer is larger than %d MiB", maxBody>>20)
 	}
 	if resp.StatusCode >= 300 {
 		apiErr := &APIError{Status: resp.StatusCode}
 		var e struct {
-			Error struct{ Code, Message string } `json:"error"`
+			Error struct {
+				Code, Message string
+				Fields        map[string]any
+			} `json:"error"`
 		}
 		if json.Unmarshal(out, &e) == nil {
-			apiErr.Code, apiErr.Message = e.Error.Code, e.Error.Message
+			apiErr.Code, apiErr.Message, apiErr.Fields = e.Error.Code, e.Error.Message, e.Error.Fields
 		}
 		if resp.StatusCode < 400 {
 			apiErr.Message = "the server answered with a redirect, which svmmctl does not follow"

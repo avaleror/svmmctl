@@ -82,7 +82,18 @@ func TestUsageErrorsExitTwo(t *testing.T) {
 			t.Errorf("%v: exit %d, want 2", args, code)
 		}
 	}
-	if code, _, errs := run(t, getenv, "", "whoami"); code != 2 || !strings.Contains(errs, "SVMM_SERVER") {
-		t.Errorf("no server: exit %d err=%q", code, errs)
+}
+
+func TestConfigErrorsExitThree(t *testing.T) {
+	for name, vars := range map[string]map[string]string{
+		"no server":     {},
+		"plain http":    {"SVMM_SERVER": "http://svmm.example", "SVMM_TOKEN": "t"},
+		"no token":      {"SVMM_SERVER": "https://svmm.example"},
+		"no token file": {"SVMM_SERVER": "https://svmm.example", "SVMM_TOKEN_FILE": "/nonexistent/token"},
+	} {
+		getenv := func(k string) string { return vars[k] }
+		if code, _, errs := run(t, getenv, "", "whoami"); code != 3 || !strings.Contains(errs, "svmmctl:") {
+			t.Errorf("%s: exit %d err=%q, want 3", name, code, errs)
+		}
 	}
 }
