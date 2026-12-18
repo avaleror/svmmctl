@@ -52,8 +52,15 @@ svmmctl api GET /vms                 # any API call: method, path and, when it t
 
 Most changes are asynchronous: the server answers `202` with a command, and the command's result comes
 later. `svmmctl` prints the command and, when asked to, waits until it is `ok`, `error` or `timeout`.
-Errors from the server (`401`, `403`, `404`, `409`, `422`, `503`) are shown with the server's message,
-and the exit status is not zero.
+Errors from the server (`401`, `403`, `404`, `409`, `422`, `503`) are shown with the server's message
+(for a `422`, also the fields it refused), and the exit status is not zero:
+
+| Exit status | Meaning |
+|---|---|
+| 0 | done |
+| 1 | the request failed, or the command ended in `error` or `timeout` |
+| 2 | bad usage: unknown command, wrong arguments |
+| 3 | the configuration cannot work: no `SVMM_SERVER`, not `https`, no token, an unreadable token or CA file |
 
 The reference of what the API offers is `docs/rest_api.yaml` in the
 SVMM workspace; the wiki page *REST API* has examples with `curl`.
