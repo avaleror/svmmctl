@@ -345,7 +345,10 @@ func gitopsShowStatus(stdout, stderr io.Writer, state, output string) int {
 		return 1
 	}
 	if output == "json" {
-		stdout.Write(b)
+		if err := emit(stdout, b); err != nil {
+			fmt.Fprintln(stderr, "svmmctl: writing output:", err)
+			return 1
+		}
 		return 0
 	}
 	var st gitopsStatus
@@ -357,12 +360,17 @@ func gitopsShowStatus(stdout, stderr io.Writer, state, output string) int {
 	if len(short) > 7 {
 		short = short[:7]
 	}
-	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+	o := &outWriter{w: stdout}
+	tw := tabwriter.NewWriter(o, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "REPO\tBRANCH\tCOMMIT\tAT\tEXIT")
 	fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\n", redactRepo(st.Repo), st.Branch, dash(short), st.At, st.Exit)
 	tw.Flush()
 	for _, l := range st.Lines {
-		fmt.Fprintln(stdout, l)
+		fmt.Fprintln(o, l)
+	}
+	if o.err != nil {
+		fmt.Fprintln(stderr, "svmmctl: writing output:", o.err)
+		return 1
 	}
 	return 0
 }

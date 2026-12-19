@@ -88,11 +88,48 @@ func getWorkload(c *client.Client, id string) (*workload, error) {
 	return &r.Workload, nil
 }
 
+// outWriter keeps the first write error, so a command that prints many lines can still end in
+// exit 1 when its output was lost.
+type outWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (o *outWriter) Write(b []byte) (int, error) {
+	if o.err != nil {
+		return 0, o.err
+	}
+	n, err := o.w.Write(b)
+	if err != nil {
+		o.err = err
+	}
+	return n, err
+}
+
+// withOutput runs f with stdout wrapped and turns a lost write into exit 1.
+func withOutput(stdout io.Writer, f func(io.Writer) error) error {
+	o := &outWriter{w: stdout}
+	err := f(o)
+	if o.err == nil {
+		return err
+	}
+	code := exitFailed
+	var exit *exitError
+	if errors.As(err, &exit) && exit.msg != "" {
+		return &exitError{code: code, msg: exit.msg + "; writing output: " + o.err.Error()}
+	}
+	return &exitError{code: code, msg: "writing output: " + o.err.Error()}
+}
+
 func workloadsTable(c *client.Client, stdout io.Writer, output string) error {
 	out, list, err := listWorkloads(c, "")
 	if err != nil || output == "json" {
 		return write(stdout, out, err)
 	}
+	return withOutput(stdout, func(stdout io.Writer) error { return workloadsRows(stdout, list) })
+}
+
+func workloadsRows(stdout io.Writer, list []workload) error {
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "ID\tNAME\tPHASE\tHOST\tLIFECYCLE\tMANAGED_BY")
 	for _, w := range list {
@@ -107,7 +144,41 @@ func workloadShow(c *client.Client, stdout io.Writer, id string) error {
 	return write(stdout, out, err)
 }
 
-// deleteWorkloads deletes the given workloads, keyed by id with their names.
+// deleteChecked reads each workload first and deletes it only when manager manages it, or with
+// force. The DELETE carries the generation read, so a workload taken over meanwhile stays.
+func deleteChecked(c *client.Client, stdout, stderr io.Writer, ids []string, names map[string]string, manager string, force bool) error {
+	code := 0
+	for _, id := range ids {
+		cur, err := getWorkload(c, id)
+		if err != nil {
+			fmt.Fprintf(stderr, "svmmctl: %s %s: %v\n", id, dash(names[id]), err)
+			code = worse(code, exitFailed)
+			continue
+		}
+		gens := map[string]int{}
+		if cur != nil {
+			if names[id] == "" {
+				names[id] = cur.name()
+			}
+			if cur.ManagedBy != manager && !force {
+				fmt.Fprintf(stderr, "svmmctl: %s %s: refused: managed by %s, not %s (-manager %s or -force deletes it)\n",
+					id, dash(names[id]), dash(cur.ManagedBy), manager, dash(cur.ManagedBy))
+				code = worse(code, exitRefused)
+				continue
+			}
+			gens[id] = cur.Generation
+		}
+		// Not found: the DELETE answers 404 as before.
+		if err := deleteWorkloads(c, stdout, stderr, []string{id}, names, gens); err != nil {
+			code = worse(code, exitFailed)
+		}
+	}
+	if code != 0 {
+		return &exitError{code: code}
+	}
+	return nil
+}
+
 // deleteWorkloads deletes by id. With a generation in gens, the DELETE carries If-Match, so a
 // workload changed or taken over since it was read is not removed (412).
 func deleteWorkloads(c *client.Client, stdout, stderr io.Writer, ids []string, names map[string]string, gens map[string]int) error {
@@ -122,7 +193,9 @@ func deleteWorkloads(c *client.Client, stdout, stderr io.Writer, ids []string, n
 			code = 1
 			continue
 		}
-		fmt.Fprintf(stdout, "%s %s: deleted\n", id, dash(names[id]))
+		if _, err := fmt.Fprintf(stdout, "%s %s: deleted\n", id, dash(names[id])); err != nil {
+			return err
+		}
 	}
 	if code != 0 {
 		return &exitError{code: code}
@@ -140,11 +213,28 @@ type reconcileOpts struct {
 
 // reconcile makes the server's workloads of opts.manager match files, or with opts.diff only says how it would.
 func reconcile(c *client.Client, stdout, stderr io.Writer, files []workloadFile, opts reconcileOpts) error {
+	return withOutput(stdout, func(stdout io.Writer) error { return reconcileAll(c, stdout, stderr, files, opts) })
+}
+
+func reconcileAll(c *client.Client, stdout, stderr io.Writer, files []workloadFile, opts reconcileOpts) error {
 	var mine []workload
 	if opts.orphans {
 		var err error
 		if _, mine, err = listWorkloads(c, opts.manager); err != nil {
 			return err
+		}
+	}
+	// No files at all is far more often a wrong path or a broken commit than a wish to
+	// delete everything, and a prune deletes disks too.
+	if opts.prune && !opts.diff && len(files) == 0 {
+		n := 0
+		for _, w := range mine {
+			if w.ManagedBy == opts.manager {
+				n++
+			}
+		}
+		if n > 0 {
+			return &exitError{code: exitRefused, msg: fmt.Sprintf("no workload files in the desired state: refusing to prune %d workload(s) of %s", n, opts.manager)}
 		}
 	}
 	code := 0

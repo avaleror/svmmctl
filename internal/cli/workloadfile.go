@@ -85,6 +85,12 @@ type workloadSource struct {
 // loadWorkloads reads every workload file under path (a file or a directory, walked
 // recursively) and checks them all. Any error stops the whole run: nothing is sent.
 func loadWorkloads(path string) (*workloadSource, error) {
+	// Resolve symlinks first: WalkDir does not follow a symlinked root, and the gitops.yaml
+	// above the files must be looked for where they really are.
+	path, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, err
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
@@ -106,6 +112,13 @@ func loadWorkloads(path string) (*workloadSource, error) {
 			// .git, .github and the like hold YAML that is not a workload.
 			if d.IsDir() && p != path && strings.HasPrefix(d.Name(), ".") {
 				return fs.SkipDir
+			}
+			// WalkDir does not follow a symlinked directory: its files would be skipped
+			// silently, and a skipped file is a pruned workload.
+			if d.Type()&fs.ModeSymlink != 0 {
+				if info, err := os.Stat(p); err == nil && info.IsDir() {
+					return fmt.Errorf("%s is a symlink to a directory: not followed", p)
+				}
 			}
 			if !d.IsDir() && isWorkloadFile(p) && !isGitOpsFile(p) {
 				paths = append(paths, p)
@@ -134,7 +147,7 @@ func loadWorkloads(path string) (*workloadSource, error) {
 }
 
 func isWorkloadFile(p string) bool {
-	ext := filepath.Ext(p)
+	ext := strings.ToLower(filepath.Ext(p))
 	return ext == ".yaml" || ext == ".yml"
 }
 
