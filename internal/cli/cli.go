@@ -272,7 +272,11 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 				names[f.ID] = f.Name
 			}
 		}
-		run = func(c *client.Client) error { return deleteChecked(c, stdout, stderr, ids, names, manager, force) }
+		run = func(c *client.Client) error {
+			return withOutput(stdout, func(stdout io.Writer) error {
+				return deleteChecked(c, stdout, stderr, ids, names, manager, force)
+			})
+		}
 	case "gitops":
 		return gitopsCmd(rest[1:], stdout, stderr, getenv, *output)
 	case "help", "-h", "--help":
