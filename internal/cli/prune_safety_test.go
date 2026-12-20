@@ -1,0 +1,141 @@
+package cli_test
+
+// Tests that svmmctl never deletes workloads by mistake.
+
+import (
+	"encoding/pem"
+	"errors"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/virtmm/svmmctl/internal/cli"
+	"github.com/virtmm/svmmctl/internal/fakeapi"
+)
+
+const psID = "0b3f1c2e-1111-4222-8333-944455556666"
+
+func psEnv(t *testing.T) func(string) string {
+	t.Helper()
+	srv := httptest.NewTLSServer(fakeapi.New("tok"))
+	t.Cleanup(srv.Close)
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600)
+	vars := map[string]string{"SVMM_SERVER": srv.URL, "SVMM_TOKEN": "tok", "SVMM_CA": ca}
+	return func(k string) string { return vars[k] }
+}
+
+func psRun(getenv func(string) string, args ...string) (int, string, string) {
+	var out, errb strings.Builder
+	code := cli.Run(args, strings.NewReader(""), &out, &errb, getenv)
+	return code, out.String(), errb.String()
+}
+
+func psFile(t *testing.T, dir, name string) {
+	t.Helper()
+	os.WriteFile(filepath.Join(dir, name), []byte("id: "+psID+"\nname: db\nmemory_mib: 512\nvcpus: 1\n"), 0o600)
+}
+
+func psExists(t *testing.T, getenv func(string) string) bool {
+	t.Helper()
+	code, _, _ := psRun(getenv, "get", "workload", psID)
+	return code == 0
+}
+
+// An empty desired state is far more often a wrong path or a broken commit than a wish to
+// delete everything: prune must refuse it (exit 5) and delete nothing.
+func TestPruneRefusesAnEmptyDesiredState(t *testing.T) {
+	getenv := psEnv(t)
+	dir := t.TempDir()
+	psFile(t, dir, "db.yaml")
+	if code, _, errs := psRun(getenv, "apply", "-f", dir); code != 0 {
+		t.Fatalf("apply: %d %s", code, errs)
+	}
+	os.Remove(filepath.Join(dir, "db.yaml"))
+	code, _, errs := psRun(getenv, "apply", "-prune", "-f", dir)
+	if code != 5 || !strings.Contains(errs, "no workload files") {
+		t.Fatalf("empty prune: code=%d err=%q", code, errs)
+	}
+	if !psExists(t, getenv) {
+		t.Fatal("the workload was deleted")
+	}
+}
+
+// delete respects managed_by like apply: another manager's workload needs -force.
+func TestDeleteRefusesAnotherManager(t *testing.T) {
+	getenv := psEnv(t)
+	dir := t.TempDir()
+	psFile(t, dir, "db.yaml")
+	if code, _, errs := psRun(getenv, "apply", "-manager", "someone", "-f", dir); code != 0 {
+		t.Fatalf("apply: %d %s", code, errs)
+	}
+	if code, _, errs := psRun(getenv, "delete", "workload", psID); code != 5 || !strings.Contains(errs+"", "someone") {
+		t.Fatalf("delete other manager: code=%d err=%q", code, errs)
+	}
+	if !psExists(t, getenv) {
+		t.Fatal("deleted without -force")
+	}
+	if code, _, errs := psRun(getenv, "delete", "-manager", "someone", "workload", psID); code != 0 {
+		t.Fatalf("delete own: code=%d err=%q", code, errs)
+	}
+	psRun(getenv, "apply", "-manager", "someone", "-f", dir)
+	if code, _, errs := psRun(getenv, "delete", "-force", "workload", psID); code != 0 || psExists(t, getenv) {
+		t.Fatalf("delete -force: code=%d err=%q", code, errs)
+	}
+}
+
+// A file in a gitops repository is deleted by removing it from git, not by hand.
+func TestDeleteRefusesAGitOpsFile(t *testing.T) {
+	getenv := psEnv(t)
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "gitops.yaml"), []byte("repo_id: lab\n"), 0o600)
+	psFile(t, dir, "db.yaml")
+	code, _, errs := psRun(getenv, "delete", "-f", filepath.Join(dir, "db.yaml"))
+	if code != 5 || !strings.Contains(errs, "gitops") {
+		t.Fatalf("code=%d err=%q", code, errs)
+	}
+}
+
+// A file that is skipped is pruned: no workload file may be skipped silently.
+func TestUpperCaseExtensionIsAWorkload(t *testing.T) {
+	getenv := psEnv(t)
+	dir := t.TempDir()
+	psFile(t, dir, "db.YAML")
+	if code, out, errs := psRun(getenv, "diff", "-f", dir); code != 4 || !strings.Contains(out, "db: create") {
+		t.Fatalf("code=%d out=%q err=%q", code, out, errs)
+	}
+}
+
+func TestSymlinkedDirectoryIsRefused(t *testing.T) {
+	getenv := psEnv(t)
+	dir, other := t.TempDir(), t.TempDir()
+	psFile(t, other, "db.yaml")
+	if err := os.Symlink(other, filepath.Join(dir, "more")); err != nil {
+		t.Skip(err)
+	}
+	if code, _, errs := psRun(getenv, "diff", "-f", dir); code != 5 || !strings.Contains(errs, "symlink") {
+		t.Fatalf("code=%d err=%q", code, errs)
+	}
+}
+
+type psBrokenPipe struct{}
+
+func (psBrokenPipe) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
+
+// A lost answer must not exit 0, for the workload commands too.
+func TestWorkloadOutputErrorsAreErrors(t *testing.T) {
+	getenv := psEnv(t)
+	dir := t.TempDir()
+	psFile(t, dir, "db.yaml")
+	for _, args := range [][]string{
+		{"apply", "-f", dir},
+		{"get", "workloads"},
+	} {
+		var errb strings.Builder
+		if code := cli.Run(args, strings.NewReader(""), psBrokenPipe{}, &errb, getenv); code != 1 {
+			t.Errorf("%v: code=%d err=%q", args, code, errb.String())
+		}
+	}
+}
