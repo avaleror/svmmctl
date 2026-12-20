@@ -7,8 +7,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/virtmm/svmmctl/internal/client"
 )
@@ -17,7 +19,18 @@ const usage = `usage: svmmctl [-o table|json] COMMAND
 
 commands:
   whoami                      who the token is, its role and clusters
+  clusters                    the clusters you can see
+  hosts                       the hosts you can see
+  vms [-q TEXT] [-cluster ID] [-host UUID] [-state STATE]
+                              the VMs you can see; -q matches name, UUID, IP or MAC
+  vm show VM                  one VM in JSON
+  vm ACTION [-wait DUR] VM    ACTION is start, stop, force_stop, reboot, pause or resume;
+                              -wait waits up to DUR (e.g. 2m) for the result
+  command [-wait DUR] ID      a command's status; -wait waits while it is pending
   api METHOD PATH [-d -]      any API call; -d - reads a JSON body from stdin
+
+VM is the VM's name (it must match one VM exactly) or AGENT_ID/UUID.
+Flags go before the positional arguments.
 
 environment:
   SVMM_SERVER      https://host:port of the SVMM server
@@ -61,6 +74,68 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 			return usageError(stderr, "whoami takes no arguments")
 		}
 		run = func(c *client.Client) error { return whoami(c, stdout, *output) }
+	case "clusters", "hosts":
+		if len(rest) != 1 {
+			return usageError(stderr, rest[0]+" takes no arguments")
+		}
+		list := map[string]func(*client.Client, io.Writer, string) error{"clusters": clusters, "hosts": hosts}[rest[0]]
+		run = func(c *client.Client) error { return list(c, stdout, *output) }
+	case "vms":
+		var q, cluster, host, state string
+		extra, err := subFlags("vms", rest[1:], func(fs *flag.FlagSet) {
+			fs.StringVar(&q, "q", "", "")
+			fs.StringVar(&cluster, "cluster", "", "")
+			fs.StringVar(&host, "host", "", "")
+			fs.StringVar(&state, "state", "", "")
+		})
+		if err == nil && len(extra) > 0 {
+			err = errors.New("vms takes only flags")
+		}
+		if err != nil {
+			return usageError(stderr, err.Error())
+		}
+		run = func(c *client.Client) error { return vms(c, stdout, *output, vmsPath(q, cluster, host, state)) }
+	case "vm":
+		if len(rest) < 2 {
+			return usageError(stderr, "vm needs show or an action")
+		}
+		action := rest[1]
+		var wait time.Duration
+		args, err := subFlags("vm "+action, rest[2:], func(fs *flag.FlagSet) {
+			if action != "show" {
+				fs.DurationVar(&wait, "wait", 0, "")
+			}
+		})
+		switch {
+		case err != nil:
+		case action != "show" && !slices.Contains(powerActions, action):
+			err = fmt.Errorf("vm: unknown action %q, use show or one of %s", action, strings.Join(powerActions, ", "))
+		case len(args) != 1:
+			err = fmt.Errorf("vm %s %w", action, errNeedsVM)
+		case wait < 0:
+			err = errors.New("-wait must not be negative")
+		}
+		if err != nil {
+			return usageError(stderr, err.Error())
+		}
+		if action == "show" {
+			run = func(c *client.Client) error { return vmShow(c, stdout, args[0]) }
+		} else {
+			run = func(c *client.Client) error { return vmPower(c, stdout, *output, action, args[0], wait) }
+		}
+	case "command":
+		var wait time.Duration
+		args, err := subFlags("command", rest[1:], func(fs *flag.FlagSet) { fs.DurationVar(&wait, "wait", 0, "") })
+		if err == nil && (len(args) != 1 || args[0] == "") {
+			err = errors.New("command needs one command ID")
+		}
+		if err == nil && wait < 0 {
+			err = errors.New("-wait must not be negative")
+		}
+		if err != nil {
+			return usageError(stderr, err.Error())
+		}
+		run = func(c *client.Client) error { return commandShow(c, stdout, *output, args[0], wait) }
 	case "api":
 		method, p, body, err := apiArgs(rest[1:], stdin)
 		if err != nil {
@@ -68,11 +143,9 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 		}
 		run = func(c *client.Client) error {
 			out, err := c.Do(method, p, body)
-			if len(out) > 0 {
-				stdout.Write(out)
-				if out[len(out)-1] != '\n' {
-					fmt.Fprintln(stdout)
-				}
+			// The body is printed on errors too: it is the server's explanation.
+			if werr := emit(stdout, out); err == nil {
+				err = werr
 			}
 			return err
 		}
@@ -120,6 +193,9 @@ func apiArgs(args []string, stdin io.Reader) (method, p string, body []byte, err
 	if len(args) == 4 {
 		if body, err = io.ReadAll(stdin); err != nil {
 			return "", "", nil, err
+		}
+		if !json.Valid(body) {
+			return "", "", nil, errors.New("the body on stdin is not valid JSON")
 		}
 	}
 	return method, p, body, nil

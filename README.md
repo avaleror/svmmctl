@@ -10,8 +10,9 @@ pools and volumes, networks, commands and their results, users and tokens, the a
 
 The only thing left out is what the API leaves out: the graphical and serial consoles.
 
-> **Status: early.** `whoami` and `api` work; the other commands below follow. This page says what
-> `svmmctl` is meant to be, so that the next commands follow it.
+> **Status: early.** `whoami`, `api`, `clusters`, `hosts`, `vms`, `vm show`, the power actions and
+> `command` work; the others follow. This page says what `svmmctl` is meant to be, so that the next
+> commands follow it.
 
 ## Authentication
 
@@ -42,9 +43,10 @@ table for people, or the server's JSON for scripts.
 svmmctl whoami                       # who the token is, its role and clusters
 svmmctl clusters                     # the clusters you can see
 svmmctl hosts                        # their hosts
-svmmctl vms                          # every VM
-svmmctl vm start AGENT UUID          # power actions: start, stop, force-stop, reboot, pause, resume
-svmmctl command ID                   # the state and the result of a command
+svmmctl vms -state running          # VMs; filters -q TEXT, -cluster ID, -host UUID, -state STATE
+svmmctl vm show web-1                # one VM in JSON; a VM is its name or AGENT_ID/UUID
+svmmctl vm start -wait 2m web-1      # power actions: start, stop, force_stop, reboot, pause, resume
+svmmctl command -wait 1m ID          # the state and the result of a command
 svmmctl api GET /vms                 # any API call: method, path and, when it takes one, a JSON body
 ```
 
