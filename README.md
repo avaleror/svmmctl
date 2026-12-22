@@ -58,7 +58,7 @@ svmmctl delete [-force] [-manager NAME] -f FILE   # or: svmmctl delete workload 
 ### Workloads from files
 
 A workload is one YAML file (`.yaml` or `.yml`, any case); a directory of them, walked recursively, is the
-desired state; a symlink to a directory inside it is an error, never skipped. `id` (a lower-case uuid) names the workload; every other key is the spec, sent as
+desired state; a symlink to a directory inside it is an error, never skipped, and so is a workload file that is a symlink (exit 5). `id` (a lower-case uuid) names the workload; every other key is the spec, sent as
 written: the VM fields of `POST /vms` (`name` is required) plus `placement`, `lifecycle`, `failover`,
 `restart_grace`, `power`, `orphan` and `cloud_init`. Any other key is an error.
 

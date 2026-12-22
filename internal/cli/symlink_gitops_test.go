@@ -23,10 +23,26 @@ func TestSymlinkIntoGitOpsIsRefused(t *testing.T) {
 	for _, args := range [][]string{
 		{"apply", "-f", dirLink},
 		{"apply", "-prune", "-f", dirLink},
-		{"delete", "-f", fileLink},
 	} {
 		code, _, errs := svmmctl(t, noEnv, args...)
 		if code != 5 || !strings.Contains(strings.ToLower(errs), "gitops") {
+			t.Errorf("%v: code=%d err=%q", args, code, errs)
+		}
+	}
+}
+
+// A workload file that is a symlink is refused, alone or inside a directory.
+func TestSymlinkedWorkloadFileIsRefused(t *testing.T) {
+	real, dir := t.TempDir(), t.TempDir()
+	target := writeFile(t, real, "a.yaml", wlYAML(idA, "web", 512))
+	link := filepath.Join(dir, "a.yaml")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip(err)
+	}
+	noEnv := func(string) string { return "" }
+	for _, args := range [][]string{{"diff", "-f", link}, {"apply", "-f", dir}, {"delete", "-f", link}} {
+		code, _, errs := svmmctl(t, noEnv, args...)
+		if code != 5 || !strings.Contains(errs, "symlink") {
 			t.Errorf("%v: code=%d err=%q", args, code, errs)
 		}
 	}

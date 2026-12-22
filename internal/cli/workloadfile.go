@@ -87,6 +87,11 @@ type workloadSource struct {
 func loadWorkloads(path string) (*workloadSource, error) {
 	// Resolve symlinks first: WalkDir does not follow a symlinked root, and the gitops.yaml
 	// above the files must be looked for where they really are.
+	if li, err := os.Lstat(path); err == nil && li.Mode()&fs.ModeSymlink != 0 {
+		if ti, err := os.Stat(path); err == nil && !ti.IsDir() {
+			return nil, fmt.Errorf("%s is a symlink: workload files must be regular files", path)
+		}
+	}
 	path, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return nil, err
@@ -121,6 +126,9 @@ func loadWorkloads(path string) (*workloadSource, error) {
 				}
 			}
 			if !d.IsDir() && isWorkloadFile(p) && !isGitOpsFile(p) {
+				if d.Type()&fs.ModeSymlink != 0 {
+					return fmt.Errorf("%s is a symlink: workload files must be regular files", p)
+				}
 				paths = append(paths, p)
 			}
 			return nil
