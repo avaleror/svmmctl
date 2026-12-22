@@ -30,7 +30,7 @@ An API token, and nothing else. There is no user name and password login in `svm
 
 The token is sent as `Authorization: Bearer <token>` on every request. Prefer the environment variable
 or a token file to a command line option: the arguments of a program are visible to the other users of
-the machine: `SVMM_TOKEN_FILE` names a file that holds the token. A server with a certificate from a
+the machine: `SVMM_TOKEN_FILE` names a file that holds the token. `svmmctl` warns on stderr (and goes on) when that file is readable by group or other: `chmod 600` it. A server with a certificate from a
 private CA is trusted with a CA file (`SVMM_CA`, PEM), not by turning verification off. Only `https://`
 servers are accepted, and redirects are never followed, so the token cannot be sent anywhere else.
 

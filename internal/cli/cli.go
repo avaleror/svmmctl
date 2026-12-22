@@ -58,7 +58,8 @@ Flags go before the positional arguments.
 
 environment:
   SVMM_SERVER      https://host:port of the SVMM server
-  SVMM_TOKEN       API token (or SVMM_TOKEN_FILE, a file that holds it)
+  SVMM_TOKEN       API token (or SVMM_TOKEN_FILE, a file that holds it; a warning if group or
+                   other can read it)
   SVMM_CA          PEM file of the CA that signed the server certificate
 
 exit status: 0 ok, 1 the request failed, 2 bad usage, 3 the configuration cannot work,
@@ -286,6 +287,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 		fmt.Fprintln(stderr, "svmmctl:", err)
 		return exitConfig
 	}
+	warnTokenFile(stderr, getenv)
 	if err := run(c); err != nil {
 		var exit *exitError
 		if !errors.As(err, &exit) {
@@ -304,6 +306,18 @@ func newClient(getenv func(string) string) (*client.Client, error) {
 		Server: getenv("SVMM_SERVER"), Token: getenv("SVMM_TOKEN"),
 		TokenFile: getenv("SVMM_TOKEN_FILE"), CAFile: getenv("SVMM_CA"),
 	})
+}
+
+// warnTokenFile says so on stderr when the token file is readable by group or other; it never
+// prints the token. It only warns: the file may be on a mount that cannot hold modes.
+func warnTokenFile(stderr io.Writer, getenv func(string) string) {
+	p := getenv("SVMM_TOKEN_FILE")
+	if p == "" || getenv("SVMM_TOKEN") != "" {
+		return
+	}
+	if info, err := os.Stat(p); err == nil && info.Mode().Perm()&0o077 != 0 {
+		fmt.Fprintf(stderr, "svmmctl: warning: %s is readable by group or other (mode %04o): chmod 600 it\n", p, info.Mode().Perm())
+	}
 }
 
 func usageError(stderr io.Writer, msg string) int {
