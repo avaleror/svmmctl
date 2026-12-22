@@ -116,7 +116,7 @@ func TestPruneSendsTheGeneration(t *testing.T) {
 		t.Fatalf("apply: %d %s", code, errs)
 	}
 	os.Remove(filepath.Join(dir, "web.yaml"))
-	if code, out, errs := run(t, getenv, "", "apply", "-prune", "-f", dir); code != 0 || !strings.Contains(out, "deleted") {
+	if code, out, errs := run(t, getenv, "", "apply", "-prune", "-manager", "svmmctl", "-f", dir); code != 0 || !strings.Contains(out, "deleted") {
 		t.Fatalf("prune: %d %q %s", code, out, errs)
 	}
 	if got != `"1"` {

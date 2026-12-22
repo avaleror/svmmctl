@@ -284,7 +284,7 @@ func TestPruneDeletesOnlyThisManagersOrphans(t *testing.T) {
 		t.Fatalf("without -prune an orphan is only reported: code=%d out=%q", code, out)
 	}
 
-	code, out, errs := svmmctl(t, env, "apply", "-prune", "-f", dir)
+	code, out, errs := svmmctl(t, env, "apply", "-prune", "-manager", "svmmctl", "-f", dir)
 	if code != 0 || f.wl[idB] != nil || f.wl[idC] == nil {
 		t.Fatalf("prune: code=%d store=%v out=%q err=%q", code, f.wl, out, errs)
 	}

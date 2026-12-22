@@ -76,8 +76,10 @@ power: running
 Every file is checked before any request: one bad file or a duplicate `id` stops the run. `apply`
 creates what is missing, replaces what differs (with the generation it just read, so it never
 overwrites a change it has not seen) and leaves the rest. Each workload belongs to a manager
-(`-manager`, default `svmmctl`): a workload of another manager is refused unless `-force`, and the
+(`-manager`, default `svmmctl` except with `-prune`): a workload of another manager is refused unless `-force`, and the
 workloads of this manager that have no file are reported as orphans and deleted only with `-prune`.
+`-prune` needs an explicit `-manager`, one name per directory: every directory applied with the
+default `svmmctl` shares it, so a prune of one directory would delete the workloads of the others.
 Orphans only exist when `-f` names a directory: a single file is not the whole desired state, so
 `-prune` with a file is a usage error. Under a directory with a `gitops.yaml` (`repo_id: NAME`),
 found in the directory of `-f` or in a parent up to the one that holds `.git`, the manager is `gitops:NAME` and `apply`

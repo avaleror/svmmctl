@@ -36,7 +36,8 @@ commands:
                               what apply would change; exit 4 when it would change something
   apply [-prune] [-force] [-manager NAME] -f PATH
                               make the workloads of NAME (default svmmctl) match the files;
-                              -prune deletes NAME's workloads that have no file
+                              -prune deletes NAME's workloads that have no file and needs
+                              an explicit -manager, one per directory
                               (only with a directory; a single file has no orphans;
                               a directory without any file is refused, exit 5),
                               -force takes over workloads of another manager
@@ -190,7 +191,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 		var path string
 		args, err := subFlags(rest[0], rest[1:], func(fs *flag.FlagSet) {
 			fs.StringVar(&path, "f", "", "")
-			fs.StringVar(&opts.manager, "manager", "svmmctl", "")
+			fs.StringVar(&opts.manager, "manager", "", "")
 			if rest[0] == "apply" {
 				fs.BoolVar(&opts.prune, "prune", false, "")
 				fs.BoolVar(&opts.force, "force", false, "")
@@ -199,11 +200,12 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 		if err == nil && (path == "" || len(args) > 0) {
 			err = fmt.Errorf("%s needs -f PATH and nothing after it", rest[0])
 		}
-		if err == nil && opts.manager == "" {
-			err = errors.New("-manager must not be empty")
-		}
 		if err != nil {
 			return usageError(stderr, err.Error())
+		}
+		managerSet := opts.manager != ""
+		if !managerSet {
+			opts.manager = "svmmctl"
 		}
 		src, err := loadWorkloads(path)
 		if err != nil {
@@ -219,6 +221,9 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 		}
 		if opts.prune && !src.Dir {
 			return usageError(stderr, "-prune needs -f DIRECTORY: a single file is not the whole desired state")
+		}
+		if opts.prune && !managerSet {
+			return usageError(stderr, "-prune needs -manager NAME: the default svmmctl is shared by every directory, so a prune would delete the workloads of the others")
 		}
 		opts.diff, opts.orphans = rest[0] == "diff", src.Dir
 		run = func(c *client.Client) error { return reconcile(c, stdout, stderr, src.Files, opts) }

@@ -54,7 +54,7 @@ func TestPruneRefusesAnEmptyDesiredState(t *testing.T) {
 		t.Fatalf("apply: %d %s", code, errs)
 	}
 	os.Remove(filepath.Join(dir, "db.yaml"))
-	code, _, errs := psRun(getenv, "apply", "-prune", "-f", dir)
+	code, _, errs := psRun(getenv, "apply", "-prune", "-manager", "svmmctl", "-f", dir)
 	if code != 5 || !strings.Contains(errs, "no workload files") {
 		t.Fatalf("empty prune: code=%d err=%q", code, errs)
 	}
@@ -137,5 +137,25 @@ func TestWorkloadOutputErrorsAreErrors(t *testing.T) {
 		if code := cli.Run(args, strings.NewReader(""), psBrokenPipe{}, &errb, getenv); code != 1 {
 			t.Errorf("%v: code=%d err=%q", args, code, errb.String())
 		}
+	}
+}
+
+// Two directories applied with the default manager share it: a prune of one must not delete
+// the other's workloads. -prune without -manager is a usage error, and with one it deletes only
+// that manager's workloads.
+func TestPruneNeedsAnExplicitManager(t *testing.T) {
+	getenv := psEnv(t)
+	teamB, teamA := t.TempDir(), t.TempDir()
+	psFile(t, teamB, "db.yaml")
+	if code, _, errs := psRun(getenv, "apply", "-f", teamB); code != 0 {
+		t.Fatalf("apply team B: %d %s", code, errs)
+	}
+	os.WriteFile(filepath.Join(teamA, "web.yaml"), []byte("id: 0b3f1c2e-2222-4222-8333-944455556666\nname: web\nmemory_mib: 512\nvcpus: 1\n"), 0o600)
+	code, _, errs := psRun(getenv, "apply", "-prune", "-f", teamA)
+	if code != 2 || !strings.Contains(errs, "-manager") || !psExists(t, getenv) {
+		t.Fatalf("prune without -manager: code=%d err=%q", code, errs)
+	}
+	if code, _, errs := psRun(getenv, "apply", "-prune", "-manager", "team-a", "-f", teamA); code != 0 || !psExists(t, getenv) {
+		t.Fatalf("prune of team-a deleted team B's workload: code=%d err=%q", code, errs)
 	}
 }
