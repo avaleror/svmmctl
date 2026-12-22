@@ -56,16 +56,13 @@ apply refuses: use diff there.
 VM is the VM's name (it must match one VM exactly) or AGENT_ID/UUID.
 Flags go before the positional arguments.
 
-exit status: 0 done, 1 the server or the network failed, 2 bad usage,
-3 refused (a bad file, another manager's workload, or 409, 412, 422), 4 diff found changes.
-
 environment:
   SVMM_SERVER      https://host:port of the SVMM server
   SVMM_TOKEN       API token (or SVMM_TOKEN_FILE, a file that holds it)
   SVMM_CA          PEM file of the CA that signed the server certificate
 
 exit status: 0 ok, 1 the request failed, 2 bad usage, 3 the configuration cannot work,
-4 diff found changes, 5 refused (a bad file, another manager, a gitops repository)
+4 diff found changes, 5 refused (a bad file, another manager, a gitops repository, or 409, 412, 422)
 `
 
 // Exit statuses.
