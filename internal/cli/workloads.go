@@ -121,6 +121,70 @@ func withOutput(stdout io.Writer, f func(io.Writer) error) error {
 	return &exitError{code: code, msg: "writing output: " + o.err.Error()}
 }
 
+// result is one line of diff, apply or delete output, as -o json prints it.
+type result struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Action string `json:"action"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// sink prints the lines of diff, apply and delete: as text, or with asJSON collected into one
+// {"results": [...], "exit": N} object by finish.
+type sink struct {
+	w      io.Writer
+	asJSON bool
+	list   []result
+}
+
+// line reports one outcome. Text: "ID NAME: action", "action (reason)" or, for a refusal, "refused: reason".
+func (s *sink) line(id, name, action, reason string) error {
+	if s.asJSON {
+		s.list = append(s.list, result{id, name, action, reason})
+		return nil
+	}
+	text := action
+	switch {
+	case reason == "":
+	case action == "refused":
+		text += ": " + reason
+	default:
+		text += " (" + reason + ")"
+	}
+	_, err := fmt.Fprintf(s.w, "%s %s: %s\n", id, name, text)
+	return err
+}
+
+// problem records a failure that is already on stderr: only -o json keeps it.
+func (s *sink) problem(id, name, action, reason string) {
+	if s.asJSON {
+		s.list = append(s.list, result{id, name, action, reason})
+	}
+}
+
+// finish prints the JSON object with the exit status err will give; text output has nothing to add.
+func (s *sink) finish(err error) error {
+	if !s.asJSON {
+		return err
+	}
+	code := exitOK
+	var exit *exitError
+	switch {
+	case errors.As(err, &exit):
+		code = exit.code
+	case err != nil:
+		code = exitFailed
+	}
+	if s.list == nil {
+		s.list = []result{}
+	}
+	b, _ := json.Marshal(map[string]any{"results": s.list, "exit": code})
+	if _, werr := fmt.Fprintf(s.w, "%s\n", b); werr != nil {
+		return werr
+	}
+	return err
+}
+
 func workloadsTable(c *client.Client, stdout io.Writer, output string) error {
 	out, list, err := listWorkloads(c, "")
 	if err != nil || output == "json" {
@@ -146,12 +210,13 @@ func workloadShow(c *client.Client, stdout io.Writer, id string) error {
 
 // deleteChecked reads each workload first and deletes it only when manager manages it, or with
 // force. The DELETE carries the generation read, so a workload taken over meanwhile stays.
-func deleteChecked(c *client.Client, stdout, stderr io.Writer, ids []string, names map[string]string, manager string, force bool) error {
+func deleteChecked(c *client.Client, out *sink, stderr io.Writer, ids []string, names map[string]string, manager string, force bool) error {
 	code := 0
 	for _, id := range ids {
 		cur, err := getWorkload(c, id)
 		if err != nil {
 			fmt.Fprintf(stderr, "svmmctl: %s %s: %v\n", id, dash(names[id]), err)
+			out.problem(id, dash(names[id]), "failed", err.Error())
 			code = worse(code, exitFailed)
 			continue
 		}
@@ -163,13 +228,14 @@ func deleteChecked(c *client.Client, stdout, stderr io.Writer, ids []string, nam
 			if cur.ManagedBy != manager && !force {
 				fmt.Fprintf(stderr, "svmmctl: %s %s: refused: managed by %s, not %s (-manager %s or -force deletes it)\n",
 					id, dash(names[id]), dash(cur.ManagedBy), manager, dash(cur.ManagedBy))
+				out.problem(id, dash(names[id]), "refused", "managed by "+dash(cur.ManagedBy)+", not "+manager)
 				code = worse(code, exitRefused)
 				continue
 			}
 			gens[id] = cur.Generation
 		}
 		// Not found: the DELETE answers 404 as before.
-		if err := deleteWorkloads(c, stdout, stderr, []string{id}, names, gens); err != nil {
+		if err := deleteWorkloads(c, out, stderr, []string{id}, names, gens); err != nil {
 			code = worse(code, exitFailed)
 		}
 	}
@@ -181,7 +247,7 @@ func deleteChecked(c *client.Client, stdout, stderr io.Writer, ids []string, nam
 
 // deleteWorkloads deletes by id. With a generation in gens, the DELETE carries If-Match, so a
 // workload changed or taken over since it was read is not removed (412).
-func deleteWorkloads(c *client.Client, stdout, stderr io.Writer, ids []string, names map[string]string, gens map[string]int) error {
+func deleteWorkloads(c *client.Client, out *sink, stderr io.Writer, ids []string, names map[string]string, gens map[string]int) error {
 	code := 0
 	for _, id := range ids {
 		var header http.Header
@@ -190,10 +256,11 @@ func deleteWorkloads(c *client.Client, stdout, stderr io.Writer, ids []string, n
 		}
 		if _, err := c.DoHeader("DELETE", workloadPath(id), nil, header); err != nil {
 			fmt.Fprintf(stderr, "svmmctl: %s %s: %v\n", id, dash(names[id]), err)
+			out.problem(id, dash(names[id]), "failed", err.Error())
 			code = 1
 			continue
 		}
-		if _, err := fmt.Fprintf(stdout, "%s %s: deleted\n", id, dash(names[id])); err != nil {
+		if err := out.line(id, dash(names[id]), "deleted", ""); err != nil {
 			return err
 		}
 	}
@@ -212,11 +279,14 @@ type reconcileOpts struct {
 }
 
 // reconcile makes the server's workloads of opts.manager match files, or with opts.diff only says how it would.
-func reconcile(c *client.Client, stdout, stderr io.Writer, files []workloadFile, opts reconcileOpts) error {
-	return withOutput(stdout, func(stdout io.Writer) error { return reconcileAll(c, stdout, stderr, files, opts) })
+func reconcile(c *client.Client, stdout, stderr io.Writer, asJSON bool, files []workloadFile, opts reconcileOpts) error {
+	return withOutput(stdout, func(stdout io.Writer) error {
+		out := &sink{w: stdout, asJSON: asJSON}
+		return out.finish(reconcileAll(c, out, stderr, files, opts))
+	})
 }
 
-func reconcileAll(c *client.Client, stdout, stderr io.Writer, files []workloadFile, opts reconcileOpts) error {
+func reconcileAll(c *client.Client, out *sink, stderr io.Writer, files []workloadFile, opts reconcileOpts) error {
 	var mine []workload
 	if opts.orphans {
 		var err error
@@ -239,7 +309,7 @@ func reconcileAll(c *client.Client, stdout, stderr io.Writer, files []workloadFi
 	}
 	code := 0
 	for _, f := range files {
-		code = worse(code, reconcileOne(c, stdout, stderr, f, opts))
+		code = worse(code, reconcileOne(c, out, stderr, f, opts))
 	}
 	inFiles := map[string]bool{}
 	for _, f := range files {
@@ -251,14 +321,14 @@ func reconcileAll(c *client.Client, stdout, stderr io.Writer, files []workloadFi
 		}
 		switch {
 		case opts.diff:
-			fmt.Fprintf(stdout, "%s %s: orphan\n", w.ID, w.name())
+			out.line(w.ID, w.name(), "orphan", "")
 			code = worse(code, exitChanges)
 		case opts.prune:
-			if err := deleteWorkloads(c, stdout, stderr, []string{w.ID}, map[string]string{w.ID: w.name()}, map[string]int{w.ID: w.Generation}); err != nil {
+			if err := deleteWorkloads(c, out, stderr, []string{w.ID}, map[string]string{w.ID: w.name()}, map[string]int{w.ID: w.Generation}); err != nil {
 				code = worse(code, exitFailed)
 			}
 		default:
-			fmt.Fprintf(stdout, "%s %s: orphan (apply -prune deletes it)\n", w.ID, w.name())
+			out.line(w.ID, w.name(), "orphan", "apply -prune deletes it")
 		}
 	}
 	if code != 0 {
@@ -268,12 +338,11 @@ func reconcileAll(c *client.Client, stdout, stderr io.Writer, files []workloadFi
 }
 
 // reconcileOne handles one file and returns its exit status.
-func reconcileOne(c *client.Client, stdout, stderr io.Writer, f workloadFile, opts reconcileOpts) int {
-	line := func(format string, a ...any) {
-		fmt.Fprintf(stdout, "%s %s: "+format+"\n", append([]any{f.ID, f.Name}, a...)...)
-	}
+func reconcileOne(c *client.Client, out *sink, stderr io.Writer, f workloadFile, opts reconcileOpts) int {
+	line := func(action, reason string) { out.line(f.ID, f.Name, action, reason) }
 	fail := func(err error) int {
 		fmt.Fprintf(stderr, "svmmctl: %s %s: %v\n", f.ID, f.Name, err)
+		out.problem(f.ID, f.Name, "failed", err.Error())
 		return 1
 	}
 	cur, err := getWorkload(c, f.ID)
@@ -286,12 +355,12 @@ func reconcileOne(c *client.Client, stdout, stderr io.Writer, f workloadFile, op
 	switch {
 	case cur == nil:
 		if opts.diff {
-			line("create")
+			line("create", "")
 			return exitChanges
 		}
 		header.Set("If-None-Match", "*")
 	case cur.ManagedBy != opts.manager && !opts.force:
-		line("refused: managed by %s (-force takes it over)", dash(cur.ManagedBy))
+		line("refused", "managed by "+dash(cur.ManagedBy)+" (-force takes it over)")
 		return exitRefused
 	default:
 		keys = changedKeys(cur.Spec, f.Spec)
@@ -301,12 +370,12 @@ func reconcileOne(c *client.Client, stdout, stderr io.Writer, f workloadFile, op
 		}
 		if len(keys) == 0 {
 			if !opts.diff {
-				line("unchanged")
+				line("unchanged", "")
 			}
 			return 0
 		}
 		if opts.diff {
-			line("update (%s)", strings.Join(keys, ", "))
+			line("update", strings.Join(keys, ", "))
 			return exitChanges
 		}
 		header.Set("If-Match", strconv.Quote(strconv.Itoa(cur.Generation)))
@@ -318,15 +387,15 @@ func reconcileOne(c *client.Client, stdout, stderr io.Writer, f workloadFile, op
 	if _, err := c.DoHeader("PUT", p, body, header); err != nil {
 		var apiErr *client.APIError
 		if errors.As(err, &apiErr) && slices.Contains([]int{409, 412, 422}, apiErr.Status) {
-			line("refused: %v", err)
+			line("refused", err.Error())
 			return exitRefused
 		}
 		return fail(err)
 	}
 	if cur == nil {
-		line("created")
+		line("created", "")
 	} else {
-		line("updated (%s)", strings.Join(keys, ", "))
+		line("updated", strings.Join(keys, ", "))
 	}
 	return 0
 }

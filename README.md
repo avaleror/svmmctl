@@ -90,6 +90,10 @@ and deletes nothing, in `apply -prune`.
 `delete` deletes only a workload of `-manager` (default `svmmctl`), or another manager's with `-force`;
 `delete -f` refuses a file in a gitops repository: remove the file from the repository instead.
 
+With `-o json`, `diff`, `apply` and `delete` print one JSON object per run instead of lines:
+`{"results":[{"id","name","action","reason"}],"exit":N}`, where `exit` is the exit status of the run
+(`reason` is left out when empty; failures and refusals are in `results` too, and still on stderr).
+
 The exit statuses are in the table below: 4 when `diff` found changes, 5 when something was refused (a bad
 file, another manager, a gitops repository, or 409, 412, 422 from the server).
 

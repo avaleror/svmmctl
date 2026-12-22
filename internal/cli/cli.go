@@ -46,6 +46,8 @@ commands:
                               (default svmmctl) manages it; -force deletes another
                               manager's; a file in a gitops repository is refused
 
+With -o json, diff, apply and delete print one object: {"results":[{"id","name","action","reason"}],"exit":N}.
+
 PATH is a workload file (.yaml or .yml, one workload each) or a directory of them, walked
 recursively. Under a directory with a gitops.yaml (repo_id: NAME), found in PATH's directory or a
 parent up to the one that holds .git, the manager is gitops:NAME, and
@@ -226,7 +228,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 			return usageError(stderr, "-prune needs -manager NAME: the default svmmctl is shared by every directory, so a prune would delete the workloads of the others")
 		}
 		opts.diff, opts.orphans = rest[0] == "diff", src.Dir
-		run = func(c *client.Client) error { return reconcile(c, stdout, stderr, src.Files, opts) }
+		run = func(c *client.Client) error { return reconcile(c, stdout, stderr, *output == "json", src.Files, opts) }
 	case "delete":
 		var path, manager string
 		var force bool
@@ -271,7 +273,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 		}
 		run = func(c *client.Client) error {
 			return withOutput(stdout, func(stdout io.Writer) error {
-				return deleteChecked(c, stdout, stderr, ids, names, manager, force)
+				out := &sink{w: stdout, asJSON: *output == "json"}
+				return out.finish(deleteChecked(c, out, stderr, ids, names, manager, force))
 			})
 		}
 	case "help", "-h", "--help":
