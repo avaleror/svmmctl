@@ -198,6 +198,9 @@ func readGitOps(dir string) (string, error) {
 		p := filepath.Join(dir, name)
 		b, err := os.ReadFile(p)
 		if errors.Is(err, fs.ErrNotExist) {
+			if _, lerr := os.Lstat(p); lerr == nil {
+				return "", fmt.Errorf("%s is a symlink to a file that does not exist", p)
+			}
 			continue
 		}
 		if err != nil {

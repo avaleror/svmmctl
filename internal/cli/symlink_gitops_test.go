@@ -47,3 +47,25 @@ func TestSymlinkedWorkloadFileIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// A gitops.yaml that is a broken symlink still marks a GitOps repository: taken for no file, a
+// prune of a subdirectory would delete the workloads of the rest.
+func TestBrokenGitOpsSymlinkIsRefused(t *testing.T) {
+	f := newFake()
+	f.seed(idB, "gitops:lab", map[string]any{"name": "db"})
+	repo := t.TempDir()
+	writeFile(t, repo, ".git/HEAD", "ref: refs/heads/main\n")
+	if err := os.Symlink("missing.yaml", filepath.Join(repo, "gitops.yaml")); err != nil {
+		t.Skip(err)
+	}
+	p := writeFile(t, repo, "vms/web.yaml", wlYAML(idA, "web", 1024))
+	for _, args := range [][]string{
+		{"apply", "-prune", "-manager", "gitops:lab", "-f", filepath.Dir(p)},
+		{"delete", "-f", p},
+	} {
+		code, _, errs := svmmctl(t, fakeEnv(t, f), args...)
+		if code != 5 || len(f.writes) != 0 || !strings.Contains(errs, "gitops.yaml") {
+			t.Errorf("%v: code=%d writes=%v err=%q", args, code, f.writes, errs)
+		}
+	}
+}
