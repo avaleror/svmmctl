@@ -65,11 +65,13 @@ func run(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(*caOut, caPEM, 0o644); err != nil {
-		return err
-	}
+	// Listen first: when the address is in use, the CA file belongs to the server that runs.
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(*caOut, caPEM, 0o644); err != nil {
+		ln.Close()
 		return err
 	}
 	srv := &http.Server{

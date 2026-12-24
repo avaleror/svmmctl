@@ -119,9 +119,14 @@ func loadWorkloads(path string) (*workloadSource, error) {
 				return fs.SkipDir
 			}
 			// WalkDir does not follow a symlinked directory: its files would be skipped
-			// silently, and a skipped file is a pruned workload.
+			// silently, and a skipped file is a pruned workload. A link that cannot be
+			// followed may stand for a directory too.
 			if d.Type()&fs.ModeSymlink != 0 {
-				if info, err := os.Stat(p); err == nil && info.IsDir() {
+				info, err := os.Stat(p)
+				if err != nil {
+					return fmt.Errorf("symlink: %w", err)
+				}
+				if info.IsDir() {
 					return fmt.Errorf("%s is a symlink to a directory: not followed", p)
 				}
 			}

@@ -5,6 +5,7 @@ package cli_test
 import (
 	"encoding/pem"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -157,5 +158,56 @@ func TestPruneNeedsAnExplicitManager(t *testing.T) {
 	}
 	if code, _, errs := psRun(getenv, "apply", "-prune", "-manager", "team-a", "-f", teamA); code != 0 || !psExists(t, getenv) {
 		t.Fatalf("prune of team-a deleted team B's workload: code=%d err=%q", code, errs)
+	}
+}
+
+// A symlink whose target cannot be read may stand for a directory of workloads: skipping it
+// would prune them.
+func TestBrokenSymlinkIsRefused(t *testing.T) {
+	getenv := psEnv(t)
+	dir := t.TempDir()
+	psFile(t, dir, "db.yaml")
+	if err := os.Symlink("missing-directory", filepath.Join(dir, "more")); err != nil {
+		t.Skip(err)
+	}
+	if code, _, errs := psRun(getenv, "diff", "-f", dir); code != 5 || !strings.Contains(errs, "more") {
+		t.Fatalf("code=%d err=%q", code, errs)
+	}
+}
+
+// A workload made by someone else between the GET (404) and the DELETE must stay: with no
+// generation read there is nothing to delete.
+func TestDeleteOfAMissingWorkloadSendsNoDelete(t *testing.T) {
+	f := newFake()
+	getenv := env(t, func(w http.ResponseWriter, r *http.Request) {
+		f.ServeHTTP(w, r)
+		if r.Method == "GET" && f.wl[idA] == nil {
+			f.seed(idA, "someone", map[string]any{"name": "new"})
+		}
+	})
+	code, _, errs := svmmctl(t, getenv, "delete", "workload", idA)
+	if code != 1 || f.wl[idA] == nil || len(f.writes) != 0 || !strings.Contains(errs, "no such workload") {
+		t.Fatalf("code=%d writes=%v err=%q", code, f.writes, errs)
+	}
+}
+
+// A commit that replaces A with B must not delete A when B was not made.
+func TestPruneKeepsOrphansWhenAWorkloadWasNotApplied(t *testing.T) {
+	for status, want := range map[int]int{422: 5, 500: 1} {
+		f := newFake()
+		f.seed(idA, "team", map[string]any{"name": "old"})
+		getenv := env(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "PUT" {
+				apiErr(w, status, "no")
+				return
+			}
+			f.ServeHTTP(w, r)
+		})
+		dir := t.TempDir()
+		writeFile(t, dir, "b.yaml", wlYAML(idB, "new", 1024))
+		code, out, errs := svmmctl(t, getenv, "apply", "-prune", "-manager", "team", "-f", dir)
+		if code != want || f.wl[idA] == nil || !strings.Contains(out, idA+" old: orphan (not deleted") {
+			t.Errorf("PUT %d: code=%d writes=%v out=%q err=%q", status, code, f.writes, out, errs)
+		}
 	}
 }

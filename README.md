@@ -58,7 +58,7 @@ svmmctl delete [-force] [-manager NAME] -f FILE   # or: svmmctl delete workload 
 ### Workloads from files
 
 A workload is one YAML file (`.yaml` or `.yml`, any case); a directory of them, walked recursively, is the
-desired state; a symlink to a directory inside it is an error, never skipped, and so is a workload file that is a symlink (exit 5). `id` (a lower-case uuid) names the workload; every other key is the spec, sent as
+desired state; a symlink to a directory inside it, or to a target that cannot be read, is an error, never skipped, and so is a workload file that is a symlink (exit 5). `id` (a lower-case uuid) names the workload; every other key is the spec, sent as
 written: the VM fields of `POST /vms` (`name` is required) plus `placement`, `lifecycle`, `failover`,
 `restart_grace`, `power`, `orphan` and `cloud_init`. Any other key is an error.
 
@@ -77,7 +77,8 @@ Every file is checked before any request: one bad file or a duplicate `id` stops
 creates what is missing, replaces what differs (with the generation it just read, so it never
 overwrites a change it has not seen) and leaves the rest. Each workload belongs to a manager
 (`-manager`, default `svmmctl` except with `-prune`): a workload of another manager is refused unless `-force`, and the
-workloads of this manager that have no file are reported as orphans and deleted only with `-prune`.
+workloads of this manager that have no file are reported as orphans and deleted only with `-prune`, and only when every file was applied: after a
+failure or a refusal the run deletes nothing.
 `-prune` needs an explicit `-manager`, one name per directory: every directory applied with the
 default `svmmctl` shares it, so a prune of one directory would delete the workloads of the others.
 Orphans only exist when `-f` names a directory: a single file is not the whole desired state, so

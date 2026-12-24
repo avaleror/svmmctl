@@ -220,22 +220,24 @@ func deleteChecked(c *client.Client, out *sink, stderr io.Writer, ids []string, 
 			code = worse(code, exitFailed)
 			continue
 		}
-		gens := map[string]int{}
-		if cur != nil {
-			if names[id] == "" {
-				names[id] = cur.name()
-			}
-			if cur.ManagedBy != manager && !force {
-				fmt.Fprintf(stderr, "svmmctl: %s %s: refused: managed by %s, not %s (-manager %s or -force deletes it)\n",
-					id, dash(names[id]), dash(cur.ManagedBy), manager, dash(cur.ManagedBy))
-				out.problem(id, dash(names[id]), "refused", "managed by "+dash(cur.ManagedBy)+", not "+manager)
-				code = worse(code, exitRefused)
-				continue
-			}
-			gens[id] = cur.Generation
+		if cur == nil {
+			// Without a generation to match, a DELETE could remove a workload made since the read.
+			fmt.Fprintf(stderr, "svmmctl: %s %s: no such workload\n", id, dash(names[id]))
+			out.problem(id, dash(names[id]), "failed", "no such workload")
+			code = worse(code, exitFailed)
+			continue
 		}
-		// Not found: the DELETE answers 404 as before.
-		if err := deleteWorkloads(c, out, stderr, []string{id}, names, gens); err != nil {
+		if names[id] == "" {
+			names[id] = cur.name()
+		}
+		if cur.ManagedBy != manager && !force {
+			fmt.Fprintf(stderr, "svmmctl: %s %s: refused: managed by %s, not %s (-manager %s or -force deletes it)\n",
+				id, dash(names[id]), dash(cur.ManagedBy), manager, dash(cur.ManagedBy))
+			out.problem(id, dash(names[id]), "refused", "managed by "+dash(cur.ManagedBy)+", not "+manager)
+			code = worse(code, exitRefused)
+			continue
+		}
+		if err := deleteWorkloads(c, out, stderr, []string{id}, names, map[string]int{id: cur.Generation}); err != nil {
 			code = worse(code, exitFailed)
 		}
 	}
@@ -245,15 +247,12 @@ func deleteChecked(c *client.Client, out *sink, stderr io.Writer, ids []string, 
 	return nil
 }
 
-// deleteWorkloads deletes by id. With a generation in gens, the DELETE carries If-Match, so a
+// deleteWorkloads deletes by id. The DELETE carries the generation in gens as If-Match, so a
 // workload changed or taken over since it was read is not removed (412).
 func deleteWorkloads(c *client.Client, out *sink, stderr io.Writer, ids []string, names map[string]string, gens map[string]int) error {
 	code := 0
 	for _, id := range ids {
-		var header http.Header
-		if g, ok := gens[id]; ok {
-			header = http.Header{"If-Match": {strconv.Quote(strconv.Itoa(g))}}
-		}
+		header := http.Header{"If-Match": {strconv.Quote(strconv.Itoa(gens[id]))}}
 		if _, err := c.DoHeader("DELETE", workloadPath(id), nil, header); err != nil {
 			fmt.Fprintf(stderr, "svmmctl: %s %s: %v\n", id, dash(names[id]), err)
 			out.problem(id, dash(names[id]), "failed", err.Error())
@@ -311,6 +310,7 @@ func reconcileAll(c *client.Client, out *sink, stderr io.Writer, files []workloa
 	for _, f := range files {
 		code = worse(code, reconcileOne(c, out, stderr, f, opts))
 	}
+	allApplied := code == 0
 	inFiles := map[string]bool{}
 	for _, f := range files {
 		inFiles[f.ID] = true
@@ -323,6 +323,9 @@ func reconcileAll(c *client.Client, out *sink, stderr io.Writer, files []workloa
 		case opts.diff:
 			out.line(w.ID, w.name(), "orphan", "")
 			code = worse(code, exitChanges)
+		case opts.prune && !allApplied:
+			// The files may replace this workload with one that was not made.
+			out.line(w.ID, w.name(), "orphan", "not deleted: not every file was applied")
 		case opts.prune:
 			if err := deleteWorkloads(c, out, stderr, []string{w.ID}, map[string]string{w.ID: w.name()}, map[string]int{w.ID: w.Generation}); err != nil {
 				code = worse(code, exitFailed)

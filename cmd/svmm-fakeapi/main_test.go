@@ -4,7 +4,10 @@ import (
 	"crypto/ecdsa"
 	"crypto/x509"
 	"encoding/pem"
+	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -54,5 +57,24 @@ func TestHostNameFromListenIsAdded(t *testing.T) {
 	leaf, _ := x509.ParseCertificate(cert.Certificate[0])
 	if len(leaf.DNSNames) != 2 || leaf.DNSNames[1] != "demo.lab" {
 		t.Errorf("DNS SANs: %v", leaf.DNSNames)
+	}
+}
+
+// A second server on the same address must not replace the CA of the one that runs.
+func TestAddressInUseLeavesTheCAFile(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	dir := t.TempDir()
+	token, ca := filepath.Join(dir, "token"), filepath.Join(dir, "ca.pem")
+	os.WriteFile(token, []byte("tok"), 0o600)
+	os.WriteFile(ca, []byte("running"), 0o600)
+	if err := run([]string{"-listen", ln.Addr().String(), "-token-file", token, "-ca-out", ca}, io.Discard); err == nil {
+		t.Fatal("two servers on one address")
+	}
+	if b, _ := os.ReadFile(ca); string(b) != "running" {
+		t.Fatalf("the CA file was replaced: %q", b)
 	}
 }
