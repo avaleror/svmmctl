@@ -209,14 +209,12 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 		}
 		src, err := loadWorkloads(path)
 		if err != nil {
-			fmt.Fprintln(stderr, "svmmctl:", err)
-			return exitRefused
+			return refuseRun(stdout, stderr, *output, err.Error())
 		}
 		if src.GitOps != "" {
 			opts.manager = "gitops:" + src.GitOps
 			if rest[0] == "apply" {
-				fmt.Fprintf(stderr, "svmmctl: %s is the GitOps repository %q: use svmmctl diff there\n", path, src.GitOps)
-				return exitRefused
+				return refuseRun(stdout, stderr, *output, fmt.Sprintf("%s is the GitOps repository %q: use svmmctl diff there", path, src.GitOps))
 			}
 		}
 		if opts.prune && !src.Dir {
@@ -257,12 +255,10 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 		} else {
 			src, err := loadWorkloads(path)
 			if err != nil {
-				fmt.Fprintln(stderr, "svmmctl:", err)
-				return exitRefused
+				return refuseRun(stdout, stderr, *output, err.Error())
 			}
 			if src.GitOps != "" {
-				fmt.Fprintf(stderr, "svmmctl: %s is in the gitops repository %q: remove the file from the repository instead\n", path, src.GitOps)
-				return exitRefused
+				return refuseRun(stdout, stderr, *output, fmt.Sprintf("%s is in the gitops repository %q: remove the file from the repository instead", path, src.GitOps))
 			}
 			for _, f := range src.Files {
 				ids = append(ids, f.ID)
@@ -288,17 +284,24 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(s
 		return exitConfig
 	}
 	warnTokenFile(stderr, getenv)
-	if err := run(c); err != nil {
-		var exit *exitError
-		if !errors.As(err, &exit) {
-			exit = &exitError{code: exitFailed, msg: err.Error()}
-		}
-		if exit.msg != "" {
-			fmt.Fprintln(stderr, "svmmctl:", exit.msg)
-		}
-		return exit.code
+	return report(stderr, run(c))
+}
+
+// report prints the message of err, when it has one, and returns its exit status.
+func report(stderr io.Writer, err error) int {
+	exit := asExit(err)
+	if exit.msg != "" {
+		fmt.Fprintln(stderr, "svmmctl:", exit.msg)
 	}
-	return exitOK
+	return exit.code
+}
+
+// refuseRun ends a diff, apply or delete before any request; with -o json it still prints the object.
+func refuseRun(stdout, stderr io.Writer, output, msg string) int {
+	return report(stderr, withOutput(stdout, func(stdout io.Writer) error {
+		out := &sink{w: stdout, asJSON: output == "json"}
+		return out.finish(&exitError{code: exitRefused, msg: msg})
+	}))
 }
 
 func newClient(getenv func(string) string) (*client.Client, error) {

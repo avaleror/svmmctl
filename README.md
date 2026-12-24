@@ -94,6 +94,8 @@ and deletes nothing, in `apply -prune`.
 With `-o json`, `diff`, `apply` and `delete` print one JSON object per run instead of lines:
 `{"results":[{"id","name","action","reason"}],"exit":N}`, where `exit` is the exit status of the run
 (`reason` is left out when empty; failures and refusals are in `results` too, and still on stderr).
+One that is about the whole run, such as a bad file or a gitops repository, has an empty `id` and
+`name`. Exit statuses 2 and 3 print no object.
 
 The exit statuses are in the table below: 4 when `diff` found changes, 5 when something was refused (a bad
 file, another manager, a gitops repository, or 409, 412, 422 from the server).

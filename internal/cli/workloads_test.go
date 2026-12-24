@@ -136,3 +136,18 @@ func TestDotDirectoriesAreNotWorkloads(t *testing.T) {
 		t.Fatalf("code=%d store=%v out=%q err=%q", code, f.wl, out, errs)
 	}
 }
+
+// The server stores the spec as sent, so a key with null is not the same as no key.
+func TestAnExplicitNullIsAChange(t *testing.T) {
+	f := newFake()
+	env := fakeEnv(t, f)
+	p := writeFile(t, t.TempDir(), "a.yaml", "id: "+idA+"\nname: web\nvnc: null\n")
+	f.seed(idA, "svmmctl", map[string]any{"name": "web"})
+	if code, out, _ := svmmctl(t, env, "diff", "-f", p); code != 4 || !strings.Contains(out, "vnc") {
+		t.Fatalf("diff: code=%d out=%q", code, out)
+	}
+	svmmctl(t, env, "apply", "-f", p)
+	if code, out, _ := svmmctl(t, env, "diff", "-f", p); code != 0 {
+		t.Fatalf("diff after apply: code=%d out=%q", code, out)
+	}
+}

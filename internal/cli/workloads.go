@@ -24,6 +24,27 @@ type exitError struct {
 
 func (e *exitError) Error() string { return e.msg }
 
+// asExit gives the exit status of any error: an error that names none is a failure.
+func asExit(err error) *exitError {
+	var exit *exitError
+	switch {
+	case err == nil:
+		return &exitError{code: exitOK}
+	case errors.As(err, &exit):
+		return exit
+	}
+	return &exitError{code: exitFailed, msg: err.Error()}
+}
+
+// verdict says how a write the server did not accept ends: refused (exit 5) or failed (exit 1).
+func verdict(err error) (action string, code int) {
+	var apiErr *client.APIError
+	if errors.As(err, &apiErr) && slices.Contains([]int{409, 412, 422}, apiErr.Status) {
+		return "refused", exitRefused
+	}
+	return "failed", exitFailed
+}
+
 // worse keeps the status that wins: 1, then 5 (refused), then 4 (changes), then 0.
 func worse(a, b int) int {
 	rank := map[int]int{exitFailed: 4, exitRefused: 3, exitChanges: 2, exitOK: 0}
@@ -163,22 +184,23 @@ func (s *sink) problem(id, name, action, reason string) {
 }
 
 // finish prints the JSON object with the exit status err will give; text output has nothing to add.
+// An err with a message is about the whole run: it becomes a result without id and name.
 func (s *sink) finish(err error) error {
 	if !s.asJSON {
 		return err
 	}
-	code := exitOK
-	var exit *exitError
-	switch {
-	case errors.As(err, &exit):
-		code = exit.code
-	case err != nil:
-		code = exitFailed
+	exit := asExit(err)
+	if exit.msg != "" {
+		action := "failed"
+		if exit.code == exitRefused {
+			action = "refused"
+		}
+		s.problem("", "", action, exit.msg)
 	}
 	if s.list == nil {
 		s.list = []result{}
 	}
-	b, _ := json.Marshal(map[string]any{"results": s.list, "exit": code})
+	b, _ := json.Marshal(map[string]any{"results": s.list, "exit": exit.code})
 	if _, werr := fmt.Fprintf(s.w, "%s\n", b); werr != nil {
 		return werr
 	}
@@ -238,7 +260,7 @@ func deleteChecked(c *client.Client, out *sink, stderr io.Writer, ids []string, 
 			continue
 		}
 		if err := deleteWorkloads(c, out, stderr, []string{id}, names, map[string]int{id: cur.Generation}); err != nil {
-			code = worse(code, exitFailed)
+			code = worse(code, asExit(err).code)
 		}
 	}
 	if code != 0 {
@@ -254,9 +276,10 @@ func deleteWorkloads(c *client.Client, out *sink, stderr io.Writer, ids []string
 	for _, id := range ids {
 		header := http.Header{"If-Match": {strconv.Quote(strconv.Itoa(gens[id]))}}
 		if _, err := c.DoHeader("DELETE", workloadPath(id), nil, header); err != nil {
+			action, c := verdict(err)
 			fmt.Fprintf(stderr, "svmmctl: %s %s: %v\n", id, dash(names[id]), err)
-			out.problem(id, dash(names[id]), "failed", err.Error())
-			code = 1
+			out.problem(id, dash(names[id]), action, err.Error())
+			code = worse(code, c)
 			continue
 		}
 		if err := out.line(id, dash(names[id]), "deleted", ""); err != nil {
@@ -328,7 +351,7 @@ func reconcileAll(c *client.Client, out *sink, stderr io.Writer, files []workloa
 			out.line(w.ID, w.name(), "orphan", "not deleted: not every file was applied")
 		case opts.prune:
 			if err := deleteWorkloads(c, out, stderr, []string{w.ID}, map[string]string{w.ID: w.name()}, map[string]int{w.ID: w.Generation}); err != nil {
-				code = worse(code, exitFailed)
+				code = worse(code, asExit(err).code)
 			}
 		default:
 			out.line(w.ID, w.name(), "orphan", "apply -prune deletes it")
@@ -348,6 +371,13 @@ func reconcileOne(c *client.Client, out *sink, stderr io.Writer, f workloadFile,
 		out.problem(f.ID, f.Name, "failed", err.Error())
 		return 1
 	}
+	refuse := func(reason string) int {
+		if out.asJSON { // text output has the reason in its line
+			fmt.Fprintf(stderr, "svmmctl: %s %s: refused: %s\n", f.ID, f.Name, reason)
+		}
+		line("refused", reason)
+		return exitRefused
+	}
 	cur, err := getWorkload(c, f.ID)
 	if err != nil {
 		return fail(err)
@@ -363,8 +393,7 @@ func reconcileOne(c *client.Client, out *sink, stderr io.Writer, f workloadFile,
 		}
 		header.Set("If-None-Match", "*")
 	case cur.ManagedBy != opts.manager && !opts.force:
-		line("refused", "managed by "+dash(cur.ManagedBy)+" (-force takes it over)")
-		return exitRefused
+		return refuse("managed by " + dash(cur.ManagedBy) + " (-force takes it over)")
 	default:
 		keys = changedKeys(cur.Spec, f.Spec)
 		if cur.ManagedBy != opts.manager {
@@ -388,10 +417,8 @@ func reconcileOne(c *client.Client, out *sink, stderr io.Writer, f workloadFile,
 		return fail(err)
 	}
 	if _, err := c.DoHeader("PUT", p, body, header); err != nil {
-		var apiErr *client.APIError
-		if errors.As(err, &apiErr) && slices.Contains([]int{409, 412, 422}, apiErr.Status) {
-			line("refused", err.Error())
-			return exitRefused
+		if _, code := verdict(err); code == exitRefused {
+			return refuse(err.Error())
 		}
 		return fail(err)
 	}
@@ -407,7 +434,8 @@ func reconcileOne(c *client.Client, out *sink, stderr io.Writer, f workloadFile,
 func changedKeys(have, want map[string]any) []string {
 	var keys []string
 	for k, v := range want {
-		if !reflect.DeepEqual(have[k], v) {
+		// A key with null is not the same as no key: the server keeps the spec as sent.
+		if old, ok := have[k]; !ok || !reflect.DeepEqual(old, v) {
 			keys = append(keys, k)
 		}
 	}
