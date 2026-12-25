@@ -62,6 +62,11 @@ func TestPruneRefusesAnEmptyDesiredState(t *testing.T) {
 	if !psExists(t, getenv) {
 		t.Fatal("the workload was deleted")
 	}
+	// Also when the manager owns nothing: the path is as wrong.
+	code, _, errs = psRun(getenv, "apply", "-prune", "-manager", "nobody", "-f", dir)
+	if code != 5 || !strings.Contains(errs, "no workload files") {
+		t.Fatalf("empty prune of an empty manager: code=%d err=%q", code, errs)
+	}
 }
 
 // delete respects managed_by like apply: another manager's workload needs -force.

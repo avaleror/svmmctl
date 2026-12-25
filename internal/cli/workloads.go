@@ -309,24 +309,16 @@ func reconcile(c *client.Client, stdout, stderr io.Writer, asJSON bool, files []
 }
 
 func reconcileAll(c *client.Client, out *sink, stderr io.Writer, files []workloadFile, opts reconcileOpts) error {
+	// No files at all is far more often a wrong path or a broken commit than a wish to
+	// delete everything, and a prune deletes disks too.
+	if opts.prune && !opts.diff && len(files) == 0 {
+		return &exitError{code: exitRefused, msg: "no workload files in the desired state: refusing to prune the workloads of " + opts.manager}
+	}
 	var mine []workload
 	if opts.orphans {
 		var err error
 		if _, mine, err = listWorkloads(c, opts.manager); err != nil {
 			return err
-		}
-	}
-	// No files at all is far more often a wrong path or a broken commit than a wish to
-	// delete everything, and a prune deletes disks too.
-	if opts.prune && !opts.diff && len(files) == 0 {
-		n := 0
-		for _, w := range mine {
-			if w.ManagedBy == opts.manager {
-				n++
-			}
-		}
-		if n > 0 {
-			return &exitError{code: exitRefused, msg: fmt.Sprintf("no workload files in the desired state: refusing to prune %d workload(s) of %s", n, opts.manager)}
 		}
 	}
 	code := 0
