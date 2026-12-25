@@ -200,7 +200,7 @@ func findGitOps(dir string) (string, error) {
 func readGitOps(dir string) (string, error) {
 	for _, name := range []string{"gitops.yaml", "gitops.yml"} {
 		p := filepath.Join(dir, name)
-		b, err := os.ReadFile(p)
+		b, err := readRegular(p)
 		if errors.Is(err, fs.ErrNotExist) {
 			if _, lerr := os.Lstat(p); lerr == nil {
 				return "", fmt.Errorf("%s is a symlink to a file that does not exist", p)
@@ -221,8 +221,20 @@ func readGitOps(dir string) (string, error) {
 	return "", nil
 }
 
+// readRegular reads p, or the file it links to, only when it is a regular file: a FIFO would block.
+func readRegular(p string) ([]byte, error) {
+	info, err := os.Stat(p)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", p)
+	}
+	return os.ReadFile(p)
+}
+
 func readWorkloadFile(p string) (*workloadFile, error) {
-	b, err := os.ReadFile(p)
+	b, err := readRegular(p)
 	if err != nil {
 		return nil, err
 	}

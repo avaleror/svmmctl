@@ -3,7 +3,9 @@ package cli_test
 import (
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // These tests use the fake server of workloads_api_test.go.
@@ -178,6 +180,34 @@ func TestGitOpsMarkerBelowTheRootIsRefused(t *testing.T) {
 		writeFile(t, asDir, "sub/"+marker+"/web.yaml", wlYAML(idA, "web", 1024))
 		if code, _, errs := svmmctl(t, env, "diff", "-f", asDir); code != 5 || !strings.Contains(errs, marker) {
 			t.Errorf("a directory called %s: code=%d err=%q", marker, code, errs)
+		}
+	}
+}
+
+// Reading a FIFO waits for a writer that may never come.
+func TestAFIFOIsRefused(t *testing.T) {
+	for _, name := range []string{"gitops.yaml", "a.yaml"} {
+		dir := t.TempDir()
+		fifo := filepath.Join(dir, name)
+		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+			t.Skip(err)
+		}
+		for _, path := range []string{dir, fifo} {
+			var code int
+			var errs string
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				code, _, errs = svmmctl(t, func(string) string { return "" }, "diff", "-f", path)
+			}()
+			select {
+			case <-done:
+				if code != 5 || !strings.Contains(errs, name+" is not a regular file") {
+					t.Errorf("%s: code=%d err=%q", path, code, errs)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: hangs", path)
+			}
 		}
 	}
 }
