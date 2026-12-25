@@ -93,3 +93,25 @@ func TestWorkloadsLifecycle(t *testing.T) {
 		t.Fatalf("/me: %d", c)
 	}
 }
+
+// An If-Match from before a delete must not match the workload made again under the same id.
+func TestTheGenerationSurvivesADelete(t *testing.T) {
+	srv := httptest.NewTLSServer(fakeapi.New("tok"))
+	defer srv.Close()
+	path := "/api/v1/workloads/" + id
+	body := map[string]any{"spec": map[string]any{"name": "web"}, "managed_by": "m"}
+	create := map[string]string{"If-None-Match": "*"}
+	old := map[string]string{"If-Match": `"1"`}
+	do(t, srv, "PUT", path, "tok", body, create)
+	if c, _, _ := do(t, srv, "DELETE", path, "tok", nil, old); c != 202 {
+		t.Fatalf("delete: %d", c)
+	}
+	if c, _, h := do(t, srv, "PUT", path, "tok", body, create); c != 201 || h.Get("ETag") != `"2"` {
+		t.Fatalf("create again: %d %v", c, h)
+	}
+	for _, method := range []string{"PUT", "DELETE"} {
+		if c, _, _ := do(t, srv, method, path, "tok", body, old); c != 412 {
+			t.Fatalf("%s with the old generation: %d", method, c)
+		}
+	}
+}

@@ -33,12 +33,13 @@ type server struct {
 	token string
 	mu    sync.Mutex
 	wl    map[string]*workload
+	gens  map[string]int // the last generation of a deleted id: an old If-Match must never match again
 }
 
 // New returns the API handler. Every request must carry Authorization: Bearer token;
 // an empty token lets nobody in.
 func New(token string) http.Handler {
-	s := &server{token: token, wl: map[string]*workload{}}
+	s := &server{token: token, wl: map[string]*workload{}, gens: map[string]int{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/me", s.me)
 	mux.HandleFunc("GET /api/v1/workloads", s.list)
@@ -119,6 +120,7 @@ func (s *server) delete(w http.ResponseWriter, r *http.Request) {
 			stale = !valid || g != cur.Generation
 		}
 		if !stale {
+			s.gens[id] = cur.Generation
 			delete(s.wl, id)
 		}
 	}
@@ -205,7 +207,7 @@ func (s *server) put(w http.ResponseWriter, r *http.Request) {
 			apiError(w, http.StatusPreconditionFailed, "generation_mismatch", "the workload exists already", nil)
 			return
 		}
-		cur = &workload{ID: id}
+		cur = &workload{ID: id, Generation: s.gens[id]}
 		code = http.StatusCreated
 	default:
 		if !exists {
