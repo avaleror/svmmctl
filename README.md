@@ -84,7 +84,8 @@ default `svmmctl` shares it, so a prune of one directory would delete the worklo
 Orphans only exist when `-f` names a directory: a single file is not the whole desired state, so
 `-prune` with a file is a usage error. Under a directory with a `gitops.yaml` (`repo_id: NAME`),
 found in the directory of `-f` or in a parent up to the one that holds `.git`, the manager is `gitops:NAME` and `apply`
-refuses: `diff` works there.
+refuses: `diff` works there. A `gitops.yaml` in a directory below the one of `-f` is an error (exit 5): run `diff` on that
+directory itself.
 
 A prune with no workload file at all (a wrong path, a commit that moved the files) is refused with exit 5
 and deletes nothing, in `apply -prune`.

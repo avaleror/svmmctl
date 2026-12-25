@@ -130,6 +130,10 @@ func loadWorkloads(path string) (*workloadSource, error) {
 					return fmt.Errorf("%s is a symlink to a directory: not followed", p)
 				}
 			}
+			// The files next to it belong to that repository's manager, not to this run's.
+			if dir := filepath.Dir(p); p != path && isGitOpsFile(p) && dir != path {
+				return fmt.Errorf("%s marks a GitOps repository inside %s: run svmmctl diff -f %s on it", p, path, dir)
+			}
 			if !d.IsDir() && isWorkloadFile(p) && !isGitOpsFile(p) {
 				if d.Type()&fs.ModeSymlink != 0 {
 					return fmt.Errorf("%s is a symlink: workload files must be regular files", p)

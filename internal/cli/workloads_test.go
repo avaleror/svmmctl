@@ -101,7 +101,6 @@ func TestGitOpsIsFoundInAParentDirectory(t *testing.T) {
 	writeFile(t, repo, "gitops.yaml", "repo_id: lab\n")
 	writeFile(t, repo, ".git/HEAD", "ref: refs/heads/main\n")
 	p := writeFile(t, repo, "vms/web.yaml", wlYAML(idA, "web", 1024))
-	writeFile(t, repo, "vms/db/gitops.yml", "repo_id: other\n") // never read as a workload
 
 	for _, target := range []string{filepath.Dir(p), p} {
 		if code, _, errs := svmmctl(t, env, "apply", "-force", "-f", target); code != 5 || len(f.writes) != 0 || !strings.Contains(errs, "diff") {
@@ -149,5 +148,36 @@ func TestAnExplicitNullIsAChange(t *testing.T) {
 	svmmctl(t, env, "apply", "-f", p)
 	if code, out, _ := svmmctl(t, env, "diff", "-f", p); code != 0 {
 		t.Fatalf("diff after apply: code=%d out=%q", code, out)
+	}
+}
+
+// The workloads below a marker belong to that repository: applied from above, they would get
+// the plain manager.
+func TestGitOpsMarkerBelowTheRootIsRefused(t *testing.T) {
+	for _, marker := range []string{"gitops.yaml", "gitops.yml"} {
+		f := newFake()
+		env := fakeEnv(t, f)
+		dir := t.TempDir()
+		writeFile(t, dir, "web.yaml", wlYAML(idA, "web", 1024))
+		writeFile(t, dir, ".hidden/"+marker, "repo_id: hidden\n")
+		if code, _, errs := svmmctl(t, env, "diff", "-f", dir); code != 4 {
+			t.Fatalf("a marker in a hidden directory: code=%d err=%q", code, errs)
+		}
+		p := writeFile(t, dir, "team/vms/"+marker, "repo_id: lab\n")
+		writeFile(t, dir, "team/vms/db.yaml", wlYAML(idB, "db", 1024))
+		for _, cmd := range []string{"diff", "apply"} {
+			code, _, errs := svmmctl(t, env, cmd, "-f", dir)
+			if code != 5 || len(f.writes) != 0 || !strings.Contains(errs, p) || !strings.Contains(errs, "svmmctl diff -f "+filepath.Dir(p)) {
+				t.Errorf("%s: code=%d writes=%v err=%q", cmd, code, f.writes, errs)
+			}
+		}
+		if code, out, errs := svmmctl(t, env, "diff", "-f", filepath.Dir(p)); code != 4 || !strings.Contains(out, "db: create") {
+			t.Errorf("diff in the repository: code=%d out=%q err=%q", code, out, errs)
+		}
+		asDir := t.TempDir()
+		writeFile(t, asDir, "sub/"+marker+"/web.yaml", wlYAML(idA, "web", 1024))
+		if code, _, errs := svmmctl(t, env, "diff", "-f", asDir); code != 5 || !strings.Contains(errs, marker) {
+			t.Errorf("a directory called %s: code=%d err=%q", marker, code, errs)
+		}
 	}
 }
