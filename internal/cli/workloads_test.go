@@ -211,3 +211,33 @@ func TestAFIFOIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// What is checked is what is sent: a value that YAML reads as another type is not converted.
+func TestAValueOfAnotherTypeIsRefused(t *testing.T) {
+	head := "id: " + idA + "\n"
+	for body, want := range map[string]string{
+		"name: 123\n":                                                      "name is not text: put it in quotes",
+		"name: web\nos_variant: true\n":                                    "os_variant is not text",
+		"name: web\npool: 2026-12-25\n":                                    "pool is not text",
+		"name: web\nplacement:\n  pinned: 1.5\n":                           "placement.pinned is not text",
+		"name: web\ncloud_init:\n  user_data: 0x10\n":                      "cloud_init.user_data is not text",
+		"name: web\nplacement:\n  host_selector:\n    since: 2026-12-25\n": "placement.host_selector.since is not text: put it in quotes",
+		"name: web\ntuning:\n  a:\n    - b: 2026-12-25\n":                  "tuning.a.0.b is not text",
+		"name: web\ntuning:\n  a: [1, true, 2.5]\n":                        "",
+		"name: web\nvnc: yes\n":                                            "vnc is not true or false",
+		"name: web\nvcpus: 2.5\n":                                          "vcpus is not a whole number",
+		"name: web\nrestart_grace: -0.5\n":                                 "restart_grace is not a whole number",
+		"name: \"123\"\nvcpus: 2.0\nvnc: true\npool: null\n":               "",
+	} {
+		f := newFake()
+		p := writeFile(t, t.TempDir(), "a.yaml", head+body)
+		code, _, errs := svmmctl(t, fakeEnv(t, f), "apply", "-f", p)
+		if want == "" {
+			if code != 0 || f.wl[idA] == nil {
+				t.Errorf("%q: code=%d err=%q", body, code, errs)
+			}
+		} else if code != 5 || len(f.writes) != 0 || !strings.Contains(errs, want) {
+			t.Errorf("%q: code=%d writes=%v err=%q", body, code, f.writes, errs)
+		}
+	}
+}

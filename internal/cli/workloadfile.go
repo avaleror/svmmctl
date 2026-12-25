@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -25,6 +28,7 @@ type workloadFile struct {
 }
 
 // fileSchema lists the keys a workload file may hold; the strict decoder refuses any other.
+// checkTypes knows only the kinds of field used here: a new kind needs a case there.
 type fileSchema struct {
 	ID          string         `yaml:"id"`
 	Name        string         `yaml:"name"`
@@ -249,6 +253,9 @@ func readWorkloadFile(p string) (*workloadFile, error) {
 	if err := decodeOne(b, &raw, false); err != nil {
 		return nil, fmt.Errorf("%s: %v", p, err)
 	}
+	if err := checkTypes("", raw, reflect.TypeFor[fileSchema]()); err != nil {
+		return nil, fmt.Errorf("%s: %v", p, err)
+	}
 	delete(raw, "id")
 	j, err := json.Marshal(raw)
 	if err != nil {
@@ -280,6 +287,59 @@ func decodeOne(b []byte, v any, strict bool) error {
 	var more any
 	if err := dec.Decode(&more); !errors.Is(err, io.EOF) {
 		return errors.New("holds more than one YAML document: one workload per file")
+	}
+	return nil
+}
+
+// checkTypes refuses a value the typed decode converted (123 to "123", yes to true, 2.5 to 2):
+// the spec is sent as v has it, so what was checked would not be what is sent.
+func checkTypes(key string, v any, t reflect.Type) error {
+	switch v.(type) {
+	case nil:
+		return nil
+	case time.Time: // sent as 2026-12-25T00:00:00Z, wherever it is
+		return fmt.Errorf("%s is not text: put it in quotes", key)
+	}
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	switch t.Kind() {
+	case reflect.Struct:
+		m, _ := v.(map[string]any)
+		for i := range t.NumField() {
+			f := t.Field(i)
+			k := f.Tag.Get("yaml")
+			if err := checkTypes(strings.TrimPrefix(key+"."+k, "."), m[k], f.Type); err != nil {
+				return err
+			}
+		}
+	case reflect.Map, reflect.Interface: // free-form: only dates are refused
+		switch v := v.(type) {
+		case map[string]any:
+			for k, e := range v {
+				if err := checkTypes(key+"."+k, e, t); err != nil {
+					return err
+				}
+			}
+		case []any:
+			for i, e := range v {
+				if err := checkTypes(fmt.Sprintf("%s.%d", key, i), e, t); err != nil {
+					return err
+				}
+			}
+		}
+	case reflect.String:
+		if _, ok := v.(string); !ok {
+			return fmt.Errorf("%s is not text: put it in quotes", key)
+		}
+	case reflect.Bool:
+		if _, ok := v.(bool); !ok {
+			return fmt.Errorf("%s is not true or false", key)
+		}
+	case reflect.Int:
+		if f, ok := v.(float64); ok && f != math.Trunc(f) {
+			return fmt.Errorf("%s is not a whole number", key)
+		}
 	}
 	return nil
 }
